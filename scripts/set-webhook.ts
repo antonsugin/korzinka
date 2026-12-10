@@ -27,7 +27,14 @@ function resolveBaseUrl(): string {
     throw new Error("Telegram webhooks require an https:// URL.");
   }
 
-  let normalized = raw.replace(/\/+$/, "");
+  if (parsed.search || parsed.hash) {
+    throw new Error(
+      "Webhook base URL must not contain query parameters or hash fragments."
+    );
+  }
+
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  let normalized = `${parsed.origin}${normalizedPath}`;
   if (normalized.endsWith("/api/webhook")) {
     normalized = normalized.slice(0, -"/api/webhook".length);
   }

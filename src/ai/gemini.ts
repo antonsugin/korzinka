@@ -20,6 +20,7 @@ import {
 const AUDIO_TEXT_TIMEOUT_MS = 8_000;
 const IMAGE_TIMEOUT_MS = 12_000;
 const RETRY_DELAY_MS = 500;
+const FAST_503_RETRY_THRESHOLD_MS = 2_000;
 
 const itemSchema: Schema = {
   type: Type.OBJECT,
@@ -113,6 +114,7 @@ export class GeminiProvider implements VoiceParser {
         });
       }
 
+      const attemptStartedAt = Date.now();
       try {
         const response = await this.ai.models.generateContent({
           model: this.model,
@@ -135,7 +137,12 @@ export class GeminiProvider implements VoiceParser {
         return parseAndValidateResult(text);
       } catch (err) {
         lastError = err;
-        if (attempt === 1 && is503Error(err)) {
+        const elapsedMs = Date.now() - attemptStartedAt;
+        const allow503Retry =
+          input.media.kind === "image" ||
+          elapsedMs < FAST_503_RETRY_THRESHOLD_MS;
+
+        if (attempt === 1 && is503Error(err) && allow503Retry) {
           const remaining = input.deadlineAt
             ? input.deadlineAt - Date.now()
             : baseTimeoutMs;

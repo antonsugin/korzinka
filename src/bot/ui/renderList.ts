@@ -1,9 +1,8 @@
 import { type Api, InlineKeyboard } from "grammy";
 import { DEPARTMENTS, getDepartment } from "../../catalog.js";
 import {
-  getActiveListMessageId,
   hasBackup,
-  setActiveListMessageId,
+  swapActiveListMessageId,
 } from "../../storage/cartRepo.js";
 import type { CartItem, CartState } from "../../storage/types.js";
 import { isMessageNotModifiedError } from "../../utils/redact.js";
@@ -176,19 +175,18 @@ export async function bumpListMessage(
   chatId: number,
   state: CartState
 ): Promise<number> {
-  const previousMsgId = await getActiveListMessageId(chatId);
   const backupExists = state.items.length === 0 ? await hasBackup(chatId) : false;
   const { text, reply_markup } = renderList(state, { kind: "home" }, backupExists);
 
-  // Send and persist the new list message first to minimize Telegram scroll-jump.
+  // Send first to minimize scroll-jump, then atomically swap using monotonic message_id.
   const sent = await api.sendMessage(chatId, text, { reply_markup });
-  await setActiveListMessageId(chatId, sent.message_id);
+  const idToDelete = await swapActiveListMessageId(chatId, sent.message_id);
 
-  if (previousMsgId !== null && previousMsgId !== sent.message_id) {
+  if (idToDelete !== null) {
     try {
-      await api.deleteMessage(chatId, previousMsgId);
+      await api.deleteMessage(chatId, idToDelete);
     } catch {
-      // Ignore if previous list message was already deleted or is too old.
+      // Ignore if superseded/previous list message was already deleted or is too old.
     }
   }
 

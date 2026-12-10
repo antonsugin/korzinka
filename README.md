@@ -106,7 +106,7 @@ npm run dev
 
 1. Push this repository to GitHub (verify `.env` is ignored via `git check-ignore -v .env`).
 2. Import the repository in [Vercel](https://vercel.com) (Hobby free plan).
-   - `api/webhook.ts` is deployed automatically as a Vercel Function with `maxDuration: 30` and `config/catalog.json` bundled via [`vercel.json`](vercel.json).
+   - `api/webhook.ts` is deployed automatically as a Vercel Function with `maxDuration: 60` and `config/catalog.json` bundled via [`vercel.json`](vercel.json).
 3. In Vercel Project Settings → **Environment Variables**, add every variable from `.env.example` (use a strong random `WEBHOOK_SECRET_TOKEN` matching `[A-Za-z0-9_-]{1,256}`).
 4. Deploy the project and note your production URL (`https://<your-project>.vercel.app`).
 5. Ensure local `npm run dev` is stopped, then register the Telegram webhook once:

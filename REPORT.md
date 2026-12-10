@@ -233,3 +233,10 @@
 2. Stop any local `npm run dev` instance.
 3. Run `npm run set-webhook -- --url=https://<your-project>.vercel.app`.
 4. Run final production verification in the Telegram group chat (voice, folder checkboxes, frequent items, recipe picker, and photo-to-list).
+
+### Pre-Deploy Audit Fixes (Stage 3–4 Audit: 0 CRITICAL, 0 HIGH)
+- **M1 (`vercel.json`, `README.md`):** Increased `api/webhook.ts` `maxDuration` from `30` to `60` seconds for headroom above file downloads and the 22s shared AI deadline.
+- **M2 (`src/storage/cartRepo.ts`, `src/bot/ui/renderList.ts`):** Added atomic Redis Lua `swapActiveListMessageId(chatId, newMsgId)` using Telegram's monotonic `message_id` (`new > current` swaps & returns `current` for deletion; `new < current` keeps `current` & returns `new` so superseded concurrent sends clean themselves up; `new == current` or missing returns `null`). Verified live against Upstash Redis.
+- **L1 (`src/ai/gemini.ts`):** Restricted the single internal `503` retry to `image` requests or fast failures (`< 2,000 ms`), so slow `503`s on `audio`/`text` hand off immediately to Groq.
+- **L2 (`scripts/set-webhook.ts`):** Rejected URLs with query parameters or hash fragments (`parsed.search` / `parsed.hash`) and built the normalized base URL from `${parsed.origin}${parsed.pathname}`.
+- **Verification:** `npx tsc --noEmit` (exit `0`), local `api/webhook.ts` smoke test (`PASS`: `405` / `401` / `400`), and live Redis `swapActiveListMessageId` test (`PASS`).

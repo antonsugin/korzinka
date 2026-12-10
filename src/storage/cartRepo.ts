@@ -38,6 +38,23 @@ const pickerKey = (chatId: number, userId: number): string =>
 
 const freqMemberKey = (name: string): string => `i:${normalizeCatalogKey(name)}`;
 
+const SWAP_LIST_MSG_ID_LUA = `
+local current = tonumber(redis.call('GET', KEYS[1]))
+local newId = tonumber(ARGV[1])
+if current == nil then
+  redis.call('SET', KEYS[1], ARGV[1])
+  return 0
+end
+if newId > current then
+  redis.call('SET', KEYS[1], ARGV[1])
+  return current
+end
+if newId == current then
+  return 0
+end
+return newId
+`;
+
 const COMPARE_AND_SWAP_LUA = `
 local current = redis.call('GET', KEYS[1])
 local expectedVersion = tonumber(ARGV[1])
@@ -188,6 +205,24 @@ export async function setActiveListMessageId(
   messageId: number
 ): Promise<void> {
   await redis.set(listMsgIdKey(chatId), messageId);
+}
+
+/**
+ * Atomically swaps the active list message ID using Telegram's monotonic message_id.
+ * Returns the message ID that should be deleted (the older message if newMsgId won,
+ * or newMsgId itself if a newer message already superseded it), or null if none.
+ */
+export async function swapActiveListMessageId(
+  chatId: number,
+  newMsgId: number
+): Promise<number | null> {
+  const toDelete = await redis.eval<string[], number>(
+    SWAP_LIST_MSG_ID_LUA,
+    [listMsgIdKey(chatId)],
+    [String(newMsgId)]
+  );
+  const parsed = Number(toDelete);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 export async function clearActiveListMessageId(chatId: number): Promise<void> {

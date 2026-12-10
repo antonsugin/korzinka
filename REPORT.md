@@ -124,3 +124,53 @@
    - **Questions before Stage 2:**
      - Should we keep `GEMINI_MODEL=gemini-3.5-flash` (relying on automatic Groq fallback during spikes), or switch `GEMINI_MODEL` to a faster/less congested Flash model (e.g. `gemini-2.5-flash` or `gemini-3.5-flash-lite`)?
      - Should we tighten the Gemini request timeout (e.g., from `15s` to `8s` or `10s`) so fallback to Groq feels responsive in Telegram (and stays comfortably within Vercel serverless limits)?
+
+---
+
+## Stage 2: Bot Core, List UI & Local Polling Test
+
+### Pre-Stage 2 Tuning & Gemini Model Benchmark
+- Updated `src/ai/gemini.ts`:
+  - Tightened timeout to `8,000 ms` for `audio`/`text` requests and `12,000 ms` for `image` requests.
+  - Kept 1 short retry (`500 ms`) strictly for immediate HTTP `503 UNAVAILABLE` responses; timeouts/aborts do not retry so `FallbackVoiceParser` falls back to Groq immediately (~9–10s total).
+- Updated `scripts/test-ai-text.ts` to accept `--gemini-model=<model>` for isolated model benchmarking.
+- Benchmarked newer Flash models in priority order (4 cases each, `thinkingConfig: { thinkingBudget: 0 }`, `8,000 ms` timeout):
+  1. `gemini-3.8-flash`: **0/4 PASS**
+     - `case-1`: timeout (`8,010 ms`, `This operation was aborted`)
+     - `case-2`: timeout (`8,003 ms`, `This operation was aborted`)
+     - `case-3`: immediate 503 + retry + timeout (`12,852 ms`, `This operation was aborted`)
+     - `case-4`: timeout (`8,003 ms`, `This operation was aborted`)
+  2. `gemini-3.7-flash`: **0/4 PASS**
+     - `case-1`: immediate 503 + retry + timeout (`9,691 ms`, `This operation was aborted`)
+     - `case-2`: immediate 503 + retry + timeout (`12,273 ms`, `This operation was aborted`)
+     - `case-3`: timeout (`8,001 ms`, `This operation was aborted`)
+     - `case-4`: timeout (`8,003 ms`, `This operation was aborted`)
+  3. `gemini-3.6-flash`: **1/4 PASS**
+     - `case-1`: timeout (`8,010 ms`, `This operation was aborted`)
+     - `case-2`: timeout (`8,002 ms`, `This operation was aborted`)
+     - `case-3`: **PASS** (`2,865 ms`, `{"intent":"update_cart","add":[],"removeIds":["item02"],"editItems":[],"recipe":null}`)
+     - `case-4`: timeout (`8,004 ms`, `This operation was aborted`)
+- **Winning model decision:** None of `gemini-3.8-flash`, `gemini-3.7-flash`, or `gemini-3.6-flash` passed 4/4 cleanly on the free tier due to ongoing Google-side high-demand stalls across Gemini 3.x Flash endpoints (and downgrades to `2.5` or `lite` were explicitly disallowed). Therefore, `GEMINI_MODEL` was kept at `gemini-3.5-flash` (no `.env` change required), relying on the 8s timeout + automatic fallback to `GroqProvider` (`openai/gpt-oss-120b`).
+
+### Created / Modified Files
+- `src/ai/gemini.ts` — tightened timeouts (`8s` audio/text, `12s` image) and 503-only single retry (`500 ms`).
+- `scripts/test-ai-text.ts` — added optional `--gemini-model=<model>` flag for single-model benchmarks.
+- `src/bot/ui/renderList.ts` — department emoji mapping (`1..6`), unchecked sorting (`category` asc, `addedAt` asc), checked items under `─── Куплено (N) ───` divider, control row (`a:freq`, `a:clean`, `a:clear`) + conditional `a:undo`, `syncPinnedList` (ignores `"message is not modified"`, recreates & pins on edit failure), and `resendPinnedList` (`/list`).
+- `src/bot/ui/renderPicker.ts` — shared checkbox picker renderer for frequent items (`mode: "frequent"`) and recipe ingredients (`mode: "recipe"`).
+- `src/bot/handlers/commands.ts` — `/start` and `/list` command handlers.
+- `src/bot/handlers/callbacks.ts` — callback query router covering `t:<id>`, `a:freq`, `a:clean`, `a:clear`, `a:undo`, `p:<idx>`, `p:apply`, `p:cancel`, and `noop` (all `callback_data` payloads are 4–8 bytes, well under Telegram's 64-byte limit).
+- `src/bot/handlers/input.ts` — `message:voice` and `message:text` handlers with immediate `👀` reaction, `.ogg` file download, `voiceParser` invocation, cart mutations, recipe picker launch, pinned list sync, and short reply echoes.
+- `src/bot/createBot.ts` — bot factory with `ALLOWED_CHAT_IDS` allowlist middleware, atomic Redis `claimUpdate(update_id)` deduplication, handler registration, and secret-redacted error handler.
+- `src/dev.ts` — local long-polling runner with webhook conflict warning and graceful `SIGINT`/`SIGTERM` shutdown.
+
+### Commands Run & Verification Outputs
+1. `npx tsc --noEmit`
+   - Result: Exit code `0` (zero TypeScript errors).
+2. `npm run dev` (live group chat test)
+   - Started `@my_korzinka_2026_bot` in long-polling mode (`AI_PROVIDER=gemini`, `parser=gemini+groq`, `GEMINI_MODEL=gemini-3.5-flash`, `GROQ_LLM_MODEL=openai/gpt-oss-120b`).
+   - Live group chat test completed by the user with zero unhandled bot errors in logs.
+   - Observed 2 live requests automatically falling back from Gemini (8s timeout) to Groq with concise, secret-free warning logs.
+   - Dev process stopped cleanly after testing.
+
+### Notes & Follow-ups
+- User completed the live test and noted several UX improvements planned for the next iteration (pending independent code audit after Stage 2 before starting Stage 3).

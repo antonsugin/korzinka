@@ -179,7 +179,16 @@ async function runSuite(provider: VoiceParser): Promise<{ passed: number; total:
 }
 
 async function main(): Promise<void> {
-  const providers: VoiceParser[] = [new GeminiProvider(), new GroqProvider()];
+  const modelFlag = process.argv.find((arg) => arg.startsWith("--gemini-model="));
+  const overrideGeminiModel = modelFlag ? modelFlag.slice("--gemini-model=".length) : undefined;
+
+  const providers: VoiceParser[] = overrideGeminiModel
+    ? [new GeminiProvider({ model: overrideGeminiModel })]
+    : [new GeminiProvider(), new GroqProvider()];
+
+  if (overrideGeminiModel) {
+    console.log(`Benchmarking Gemini model override: ${overrideGeminiModel}`);
+  }
   let allPassed = true;
 
   for (const provider of providers) {

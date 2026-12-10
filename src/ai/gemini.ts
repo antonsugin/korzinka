@@ -14,8 +14,9 @@ import {
   type VoiceParser,
 } from "./types.js";
 
-const REQUEST_TIMEOUT_MS = 15_000;
-const RETRY_DELAY_MS = 750;
+const AUDIO_TEXT_TIMEOUT_MS = 8_000;
+const IMAGE_TIMEOUT_MS = 12_000;
+const RETRY_DELAY_MS = 500;
 
 const itemSchema: Schema = {
   type: Type.OBJECT,
@@ -75,6 +76,7 @@ function sanitizeGeminiError(err: unknown, apiKey: string): string {
 
 function is503Error(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return false;
   const withStatus = err as Error & { status?: unknown };
   if (withStatus.status === 503) return true;
   const msg = err.message.toLowerCase();
@@ -99,6 +101,8 @@ export class GeminiProvider implements VoiceParser {
 
   public async parse(input: ParseInput): Promise<ParseResult> {
     const parts = this.buildParts(input);
+    const timeoutMs =
+      input.media.kind === "image" ? IMAGE_TIMEOUT_MS : AUDIO_TEXT_TIMEOUT_MS;
 
     let lastError: unknown;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -113,7 +117,7 @@ export class GeminiProvider implements VoiceParser {
             thinkingConfig: {
               thinkingBudget: 0,
             },
-            abortSignal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            abortSignal: AbortSignal.timeout(timeoutMs),
           },
         });
 

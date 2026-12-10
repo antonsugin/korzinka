@@ -1,6 +1,6 @@
 import { InlineKeyboard } from "grammy";
 import type { PickerSession } from "../../storage/types.js";
-import { CATEGORY_EMOJI, type RenderedMessage } from "./renderList.js";
+import { truncateButtonLabel, type RenderedMessage } from "./renderList.js";
 
 export function renderPicker(session: PickerSession): RenderedMessage {
   const selectedCount = session.options.filter((opt) => opt.selected).length;
@@ -14,8 +14,10 @@ export function renderPicker(session: PickerSession): RenderedMessage {
 
   session.options.forEach((opt, index) => {
     const marker = opt.selected ? "☑️" : "⬜";
-    const emoji = CATEGORY_EMOJI[opt.category] ?? "❄️";
-    kb.text(`${marker} ${emoji} ${opt.name}`, `p:${index}`).row();
+    kb.text(
+      truncateButtonLabel(`${marker} ${opt.emoji} ${opt.name}`),
+      `p:${index}`
+    ).row();
   });
 
   kb.text("➕ Добавить выбранное", "p:apply").text("❌ Отмена", "p:cancel");

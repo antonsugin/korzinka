@@ -1,9 +1,9 @@
 import { z } from "zod";
-import type { Category } from "../storage/types.js";
+import { resolveCatalogMeta, resolveDepartmentId } from "../catalog.js";
 
 export type ParseMedia =
   | { kind: "audio"; buffer: Buffer; mimeType: string }
-  | { kind: "image"; buffer: Buffer; mimeType: string }
+  | { kind: "image"; buffer: Buffer; mimeType: string; caption?: string }
   | { kind: "text"; text: string };
 
 export interface CurrentCartItem {
@@ -15,56 +15,85 @@ export interface CurrentCartItem {
 export interface ParseInput {
   media: ParseMedia;
   currentItems: CurrentCartItem[];
+  deadlineAt?: number;
 }
 
-export const categorySchema: z.ZodType<Category> = z.union([
-  z.literal(1),
-  z.literal(2),
-  z.literal(3),
-  z.literal(4),
-  z.literal(5),
-  z.literal(6),
-]);
+const MAX_AI_ARRAY_ITEMS = 50;
 
-export const parsedItemSchema = z.object({
-  name: z.string().trim().min(1),
-  category: categorySchema,
-});
+export const parsedItemSchema = z
+  .object({
+    name: z.coerce.string().trim().min(1),
+    department: z.preprocess(
+      (val) => resolveDepartmentId(val),
+      z.string()
+    ),
+    emoji: z
+      .preprocess((val) => (typeof val === "string" ? val.trim() : ""), z.string())
+      .default(""),
+  })
+  .transform((item) => {
+    const resolved = resolveCatalogMeta(item.name, item.department, item.emoji);
+    return {
+      name: item.name,
+      department: resolved.department,
+      emoji: resolved.emoji,
+    };
+  });
 
 export const parsedEditSchema = z.object({
-  id: z.string().trim().min(1),
-  newName: z.string().trim().min(1),
+  id: z.coerce.string().trim().min(1),
+  newName: z.coerce.string().trim().min(1),
 });
 
 export const parsedRecipeSchema = z.object({
-  dishName: z.string().trim().min(1),
-  ingredients: z.array(parsedItemSchema).min(1),
+  dishName: z.coerce.string().trim().min(1),
+  ingredients: z.array(parsedItemSchema).max(MAX_AI_ARRAY_ITEMS).default([]),
 });
 
-export const parseResultSchema = z
-  .object({
-    intent: z.enum(["update_cart", "recipe"]),
-    add: z.array(parsedItemSchema),
-    removeIds: z.array(z.string().trim().min(1)),
-    editItems: z.array(parsedEditSchema),
-    recipe: parsedRecipeSchema.nullable(),
-  })
-  .superRefine((val, ctx) => {
-    if (val.intent === "recipe" && val.recipe === null) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["recipe"],
-        message: "recipe must be non-null when intent is 'recipe'",
-      });
+const rawParseResultSchema = z.object({
+  intent: z
+    .preprocess(
+      (val) => (val === "recipe" ? "recipe" : "update_cart"),
+      z.enum(["update_cart", "recipe"])
+    )
+    .default("update_cart"),
+  add: z.array(parsedItemSchema).max(MAX_AI_ARRAY_ITEMS).default([]),
+  removeIds: z
+    .array(z.coerce.string().trim().min(1))
+    .max(MAX_AI_ARRAY_ITEMS)
+    .default([]),
+  editItems: z.array(parsedEditSchema).max(MAX_AI_ARRAY_ITEMS).default([]),
+  recipe: parsedRecipeSchema.nullable().default(null),
+});
+
+export const parseResultSchema = rawParseResultSchema.transform((val) => {
+  if (val.intent === "recipe") {
+    if (!val.recipe || val.recipe.ingredients.length === 0) {
+      return {
+        intent: "update_cart" as const,
+        add: val.add,
+        removeIds: val.removeIds,
+        editItems: val.editItems,
+        recipe: null,
+      };
     }
-    if (val.intent === "update_cart" && val.recipe !== null) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["recipe"],
-        message: "recipe must be null when intent is 'update_cart'",
-      });
-    }
-  });
+    return {
+      intent: "recipe" as const,
+      add: [],
+      removeIds: [],
+      editItems: [],
+      recipe: val.recipe,
+    };
+  }
+
+  return {
+    intent: "update_cart" as const,
+    add: val.add,
+    removeIds: val.removeIds,
+    editItems: val.editItems,
+    recipe: null,
+  };
+});
 
 export type ParseResult = z.infer<typeof parseResultSchema>;
 
@@ -85,41 +114,69 @@ export class UnsupportedMediaError extends Error {
 
 export class TransientAiError extends Error {
   public readonly statusCode?: number;
+  public readonly isTimeout: boolean;
 
-  constructor(message: string, statusCode?: number) {
+  constructor(
+    message: string,
+    options?: { statusCode?: number; isTimeout?: boolean }
+  ) {
     super(message);
     this.name = "TransientAiError";
-    this.statusCode = statusCode;
+    this.statusCode = options?.statusCode;
+    this.isTimeout = Boolean(options?.isTimeout);
   }
 }
 
-export function isTransientAiError(err: unknown): boolean {
-  if (err instanceof TransientAiError) {
+export function extractStatusCode(err: unknown): number | undefined {
+  if (err instanceof TransientAiError && err.statusCode !== undefined) {
+    return err.statusCode;
+  }
+  if (err instanceof Error) {
+    const withStatus = err as Error & { status?: unknown; statusCode?: unknown };
+    if (typeof withStatus.status === "number") return withStatus.status;
+    if (typeof withStatus.statusCode === "number") return withStatus.statusCode;
+  }
+  return undefined;
+}
+
+export function isTimeoutError(err: unknown): boolean {
+  if (err instanceof TransientAiError && err.isTimeout) {
     return true;
   }
   if (!(err instanceof Error)) {
     return false;
   }
-
-  const withStatus = err as Error & { status?: unknown; code?: unknown };
-  const status = typeof withStatus.status === "number" ? withStatus.status : undefined;
-  if (status === 503 || status === 429 || status === 504) {
-    return true;
-  }
-
   if (err.name === "TimeoutError" || err.name === "AbortError") {
     return true;
   }
-
   const msg = err.message.toLowerCase();
   return (
-    msg.includes("503") ||
-    msg.includes("unavailable") ||
-    msg.includes("high demand") ||
     msg.includes("timed out") ||
     msg.includes("timeout") ||
-    msg.includes("aborted due to timeout")
+    msg.includes("aborted") ||
+    msg.includes("deadline exceeded")
   );
+}
+
+export function shouldTriggerGeminiCooldown(err: unknown): boolean {
+  if (isTimeoutError(err)) {
+    return true;
+  }
+  const status = extractStatusCode(err);
+  if (status === 429 || status === 503) {
+    return true;
+  }
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      msg.includes("503") ||
+      msg.includes("429") ||
+      msg.includes("unavailable") ||
+      msg.includes("high demand") ||
+      msg.includes("resource_exhausted")
+    );
+  }
+  return false;
 }
 
 export function stripMarkdownJsonFences(raw: string): string {

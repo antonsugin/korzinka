@@ -1,46 +1,151 @@
 import { randomInt } from "node:crypto";
+import { normalizeCatalogKey, resolveCatalogMeta } from "../catalog.js";
 import { redis } from "./redis.js";
 import type {
   AddItemInput,
-  AddItemsResult,
+  ApplyCartMutationsInput,
+  ApplyCartMutationsResult,
   CartItem,
   CartState,
-  Category,
   CleanCheckedResult,
   ClearWithBackupResult,
-  EditItemInput,
-  EditItemsResult,
+  EditedItemSummary,
   FrequentItem,
+  PickerOption,
   PickerSession,
-  RemoveItemsResult,
   RestoreBackupResult,
   ToggleItemResult,
 } from "./types.js";
 
+export const MAX_CART_ITEMS = 80;
+
 const DEDUP_TTL_SECONDS = 300;
 const BACKUP_TTL_SECONDS = 86_400;
 const PICKER_TTL_SECONDS = 900;
+const FREQ_MAX_ENTRIES = 100;
+const MAX_OPTIMISTIC_RETRIES = 5;
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const ID_LENGTH = 6;
 
 const dedupKey = (updateId: number): string => `dedup:update:${updateId}`;
 const stateKey = (chatId: number): string => `cart:${chatId}:state`;
+const listMsgIdKey = (chatId: number): string => `cart:${chatId}:listMsgId`;
 const backupKey = (chatId: number): string => `cart:${chatId}:backup`;
 const freqKey = (chatId: number): string => `cart:${chatId}:freq`;
 const metaKey = (chatId: number): string => `cart:${chatId}:meta`;
 const pickerKey = (chatId: number, userId: number): string =>
   `cart:${chatId}:picker:${userId}`;
 
-function normalizeName(name: string): string {
-  return name.trim().toLowerCase();
+const freqMemberKey = (name: string): string => `i:${normalizeCatalogKey(name)}`;
+
+const COMPARE_AND_SWAP_LUA = `
+local current = redis.call('GET', KEYS[1])
+local expectedVersion = tonumber(ARGV[1])
+local newPayload = ARGV[2]
+if current == false then
+  if expectedVersion ~= 0 then
+    return 0
+  end
+else
+  local ok, decoded = pcall(cjson.decode, current)
+  local currentVersion = (ok and type(decoded) == 'table' and tonumber(decoded.version)) or 0
+  if currentVersion ~= expectedVersion then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], newPayload)
+return 1
+`;
+
+interface RawLegacyCartItem {
+  id?: unknown;
+  name?: unknown;
+  department?: unknown;
+  category?: unknown;
+  emoji?: unknown;
+  checked?: unknown;
+  addedAt?: unknown;
 }
 
-function toCategory(value: unknown): Category {
-  const num = typeof value === "number" ? value : Number(value);
-  if (num === 1 || num === 2 || num === 3 || num === 4 || num === 5 || num === 6) {
-    return num;
+interface StoredMetaEntry {
+  name: string;
+  department: string;
+  emoji: string;
+}
+
+function migrateItem(raw: unknown): CartItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as RawLegacyCartItem;
+  const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : null;
+  const name =
+    typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : null;
+  if (!id || !name) return null;
+
+  const { department, emoji } = resolveCatalogMeta(
+    name,
+    obj.department ?? obj.category,
+    obj.emoji
+  );
+
+  return {
+    id,
+    name,
+    department,
+    emoji,
+    checked: Boolean(obj.checked),
+    addedAt: typeof obj.addedAt === "number" ? obj.addedAt : Date.now(),
+  };
+}
+
+function migratePickerOption(raw: unknown): PickerOption | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const name =
+    typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : null;
+  if (!name) return null;
+
+  const { department, emoji } = resolveCatalogMeta(
+    name,
+    obj.department ?? obj.category,
+    obj.emoji
+  );
+
+  return {
+    name,
+    department,
+    emoji,
+    selected: Boolean(obj.selected),
+  };
+}
+
+function createEmptyState(): CartState {
+  return {
+    version: 0,
+    items: [],
+    lastEcho: null,
+    updatedAt: Date.now(),
+  };
+}
+
+function normalizeState(raw: unknown): CartState {
+  if (!raw || typeof raw !== "object") {
+    return createEmptyState();
   }
-  return 5;
+  const obj = raw as Record<string, unknown>;
+  const rawItems = Array.isArray(obj.items) ? obj.items : [];
+  const items = rawItems
+    .map(migrateItem)
+    .filter((item): item is CartItem => item !== null);
+
+  return {
+    version:
+      typeof obj.version === "number" && Number.isInteger(obj.version) && obj.version >= 0
+        ? obj.version
+        : 0,
+    items,
+    lastEcho: typeof obj.lastEcho === "string" ? obj.lastEcho : null,
+    updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : Date.now(),
+  };
 }
 
 function generateItemId(existingIds: Set<string>): string {
@@ -57,13 +162,8 @@ function generateItemId(existingIds: Set<string>): string {
   throw new Error("Failed to generate a unique cart item ID");
 }
 
-function createEmptyState(): CartState {
-  return {
-    pinnedMessageId: null,
-    items: [],
-    lastEcho: null,
-    updatedAt: Date.now(),
-  };
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function claimUpdate(updateId: number): Promise<boolean> {
@@ -74,26 +174,29 @@ export async function claimUpdate(updateId: number): Promise<boolean> {
   return result === "OK";
 }
 
-export async function getState(chatId: number): Promise<CartState> {
-  const raw = await redis.get<CartState>(stateKey(chatId));
-  if (!raw || typeof raw !== "object" || !Array.isArray(raw.items)) {
-    return createEmptyState();
-  }
-  return {
-    pinnedMessageId: typeof raw.pinnedMessageId === "number" ? raw.pinnedMessageId : null,
-    items: raw.items,
-    lastEcho: typeof raw.lastEcho === "string" ? raw.lastEcho : null,
-    updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : Date.now(),
-  };
+export async function getActiveListMessageId(
+  chatId: number
+): Promise<number | null> {
+  const raw = await redis.get<number | string>(listMsgIdKey(chatId));
+  if (raw === null || raw === undefined) return null;
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-export async function saveState(chatId: number, state: CartState): Promise<CartState> {
-  const nextState: CartState = {
-    ...state,
-    updatedAt: Date.now(),
-  };
-  await redis.set(stateKey(chatId), nextState);
-  return nextState;
+export async function setActiveListMessageId(
+  chatId: number,
+  messageId: number
+): Promise<void> {
+  await redis.set(listMsgIdKey(chatId), messageId);
+}
+
+export async function clearActiveListMessageId(chatId: number): Promise<void> {
+  await redis.del(listMsgIdKey(chatId));
+}
+
+export async function getState(chatId: number): Promise<CartState> {
+  const raw = await redis.get<unknown>(stateKey(chatId));
+  return normalizeState(raw);
 }
 
 export async function hasBackup(chatId: number): Promise<boolean> {
@@ -101,262 +204,464 @@ export async function hasBackup(chatId: number): Promise<boolean> {
   return exists === 1;
 }
 
+export async function mutateState<T>(
+  chatId: number,
+  mutator: (draft: CartState) => { changed: boolean; result: T }
+): Promise<{ state: CartState; result: T }> {
+  for (let attempt = 1; attempt <= MAX_OPTIMISTIC_RETRIES; attempt++) {
+    const current = await getState(chatId);
+    const expectedVersion = current.version;
+    const draft: CartState = {
+      version: expectedVersion,
+      items: current.items.map((item) => ({ ...item })),
+      lastEcho: current.lastEcho,
+      updatedAt: current.updatedAt,
+    };
+
+    const { changed, result } = mutator(draft);
+    if (!changed) {
+      return { state: current, result };
+    }
+
+    const nextState: CartState = {
+      ...draft,
+      version: expectedVersion + 1,
+      updatedAt: Date.now(),
+    };
+
+    const casResult = await redis.eval<string[], number>(
+      COMPARE_AND_SWAP_LUA,
+      [stateKey(chatId)],
+      [String(expectedVersion), JSON.stringify(nextState)]
+    );
+
+    if (Number(casResult) === 1) {
+      return { state: nextState, result };
+    }
+
+    if (attempt < MAX_OPTIMISTIC_RETRIES) {
+      await sleep(20 + randomInt(0, 40));
+    }
+  }
+
+  throw new Error(
+    `Concurrent cart state update conflict after ${MAX_OPTIMISTIC_RETRIES} retries`
+  );
+}
+
+async function syncFreqAndMeta(
+  chatId: number,
+  addedOrUnchecked: CartItem[],
+  edited: EditedItemSummary[]
+): Promise<void> {
+  if (addedOrUnchecked.length === 0 && edited.length === 0) {
+    return;
+  }
+
+  // Read existing scores for renamed items before executing the atomic multi block.
+  const renameTransfers: Array<{
+    oldKey: string;
+    newKey: string;
+    score: number;
+    entry: StoredMetaEntry;
+  }> = [];
+
+  for (const edit of edited) {
+    const oldKey = freqMemberKey(edit.oldName);
+    const newKey = freqMemberKey(edit.newName);
+    const score =
+      oldKey !== newKey
+        ? Number((await redis.zscore(freqKey(chatId), oldKey)) ?? 0)
+        : 0;
+    renameTransfers.push({
+      oldKey,
+      newKey,
+      score,
+      entry: {
+        name: edit.newName,
+        department: edit.department,
+        emoji: edit.emoji,
+      },
+    });
+  }
+
+  const tx = redis.multi();
+  const metaUpdates: Record<string, string> = {};
+
+  for (const item of addedOrUnchecked) {
+    const key = freqMemberKey(item.name);
+    tx.zincrby(freqKey(chatId), 1, key);
+    metaUpdates[key] = JSON.stringify({
+      name: item.name,
+      department: item.department,
+      emoji: item.emoji,
+    } satisfies StoredMetaEntry);
+  }
+
+  for (const transfer of renameTransfers) {
+    if (transfer.oldKey !== transfer.newKey) {
+      if (transfer.score > 0) {
+        tx.zrem(freqKey(chatId), transfer.oldKey);
+        tx.zincrby(freqKey(chatId), transfer.score, transfer.newKey);
+      }
+      tx.hdel(metaKey(chatId), transfer.oldKey);
+    }
+    metaUpdates[transfer.newKey] = JSON.stringify(transfer.entry);
+  }
+
+  if (Object.keys(metaUpdates).length > 0) {
+    tx.hset(metaKey(chatId), metaUpdates);
+  }
+
+  // Keep only the top FREQ_MAX_ENTRIES highest-scoring items.
+  tx.zremrangebyrank(freqKey(chatId), 0, -(FREQ_MAX_ENTRIES + 1));
+
+  await tx.exec();
+}
+
+export async function applyCartMutations(
+  chatId: number,
+  input: ApplyCartMutationsInput
+): Promise<ApplyCartMutationsResult> {
+  const { state, result } = await mutateState(chatId, (draft) => {
+    const removed: CartItem[] = [];
+    const edited: EditedItemSummary[] = [];
+    const added: CartItem[] = [];
+    const unchecked: CartItem[] = [];
+    const skippedDuplicates: string[] = [];
+    const skippedCap: string[] = [];
+
+    let changed = false;
+
+    // 1. Removals
+    if (input.removeIds && input.removeIds.length > 0) {
+      const idSet = new Set(input.removeIds);
+      const remaining: CartItem[] = [];
+      for (const item of draft.items) {
+        if (idSet.has(item.id)) {
+          removed.push(item);
+          changed = true;
+        } else {
+          remaining.push(item);
+        }
+      }
+      draft.items = remaining;
+    }
+
+    // 2. Edits / Renames
+    if (input.editItems && input.editItems.length > 0) {
+      const idsToDrop = new Set<string>();
+      for (const edit of input.editItems) {
+        const trimmedNewName = edit.newName.trim();
+        if (!trimmedNewName) continue;
+
+        const target = draft.items.find(
+          (item) => item.id === edit.id && !idsToDrop.has(item.id)
+        );
+        if (!target) continue;
+
+        const oldName = target.name;
+        if (oldName === trimmedNewName) continue;
+
+        const conflict = draft.items.find(
+          (item) =>
+            item.id !== target.id &&
+            !idsToDrop.has(item.id) &&
+            normalizeCatalogKey(item.name) === normalizeCatalogKey(trimmedNewName)
+        );
+
+        const resolved = resolveCatalogMeta(
+          trimmedNewName,
+          target.department,
+          target.emoji
+        );
+
+        if (conflict) {
+          if (!conflict.checked) {
+            idsToDrop.add(target.id);
+            edited.push({
+              id: target.id,
+              oldName,
+              newName: trimmedNewName,
+              department: conflict.department,
+              emoji: conflict.emoji,
+            });
+            changed = true;
+            continue;
+          }
+          idsToDrop.add(conflict.id);
+        }
+
+        target.name = trimmedNewName;
+        target.department = resolved.department;
+        target.emoji = resolved.emoji;
+        edited.push({
+          id: target.id,
+          oldName,
+          newName: trimmedNewName,
+          department: target.department,
+          emoji: target.emoji,
+        });
+        changed = true;
+      }
+
+      if (idsToDrop.size > 0) {
+        draft.items = draft.items.filter((item) => !idsToDrop.has(item.id));
+      }
+    }
+
+    // 3. Additions (with dedup, re-add unchecking, catalog overrides, and 80-item cap)
+    if (input.add && input.add.length > 0) {
+      const existingIds = new Set(draft.items.map((item) => item.id));
+      const seenBatchKeys = new Set<string>();
+      const baseNow = Date.now();
+      let offset = 0;
+
+      for (const rawItem of input.add) {
+        const trimmedName = rawItem.name.trim();
+        if (!trimmedName) continue;
+
+        const key = normalizeCatalogKey(trimmedName);
+        if (seenBatchKeys.has(key)) {
+          skippedDuplicates.push(trimmedName);
+          continue;
+        }
+        seenBatchKeys.add(key);
+
+        const resolved = resolveCatalogMeta(
+          trimmedName,
+          rawItem.department,
+          rawItem.emoji
+        );
+
+        const existing = draft.items.find(
+          (item) => normalizeCatalogKey(item.name) === key
+        );
+
+        if (existing) {
+          if (!existing.checked) {
+            skippedDuplicates.push(trimmedName);
+            continue;
+          }
+
+          existing.checked = false;
+          existing.name = trimmedName;
+          existing.department = resolved.department;
+          existing.emoji = resolved.emoji;
+          existing.addedAt = baseNow + offset++;
+          unchecked.push({ ...existing });
+          changed = true;
+          continue;
+        }
+
+        if (draft.items.length >= MAX_CART_ITEMS) {
+          skippedCap.push(trimmedName);
+          continue;
+        }
+
+        const created: CartItem = {
+          id: generateItemId(existingIds),
+          name: trimmedName,
+          department: resolved.department,
+          emoji: resolved.emoji,
+          checked: false,
+          addedAt: baseNow + offset++,
+        };
+        draft.items.push(created);
+        added.push({ ...created });
+        changed = true;
+      }
+    }
+
+    // 4. Echo update (computed inside the single atomic CAS write)
+    if (input.lastEcho !== undefined) {
+      const nextEcho =
+        typeof input.lastEcho === "function"
+          ? input.lastEcho({
+              added,
+              unchecked,
+              removed,
+              edited,
+              skippedDuplicates,
+              skippedCap,
+            })
+          : input.lastEcho;
+      if (nextEcho !== undefined && draft.lastEcho !== nextEcho) {
+        draft.lastEcho = nextEcho;
+        changed = true;
+      }
+    }
+
+    return {
+      changed,
+      result: {
+        added,
+        unchecked,
+        removed,
+        edited,
+        skippedDuplicates,
+        skippedCap,
+      },
+    };
+  });
+
+  await syncFreqAndMeta(
+    chatId,
+    [...result.added, ...result.unchecked],
+    result.edited
+  );
+
+  return { state, ...result };
+}
+
 export async function addItems(
   chatId: number,
   incoming: AddItemInput[],
   lastEcho?: string | null
-): Promise<AddItemsResult> {
-  const state = await getState(chatId);
-  const existingIds = new Set(state.items.map((item) => item.id));
-  const seenBatchKeys = new Set<string>();
-
-  const added: CartItem[] = [];
-  const unchecked: CartItem[] = [];
-  const skippedDuplicates: string[] = [];
-  const freqUpdates: Array<{ name: string; category: Category }> = [];
-
-  const baseNow = Date.now();
-  let offset = 0;
-
-  for (const rawItem of incoming) {
-    const trimmedName = rawItem.name.trim();
-    if (!trimmedName) continue;
-
-    const key = normalizeName(trimmedName);
-    if (seenBatchKeys.has(key)) {
-      skippedDuplicates.push(trimmedName);
-      continue;
-    }
-    seenBatchKeys.add(key);
-
-    const category = toCategory(rawItem.category);
-    const existing = state.items.find((item) => normalizeName(item.name) === key);
-
-    if (existing) {
-      if (!existing.checked) {
-        skippedDuplicates.push(trimmedName);
-        continue;
-      }
-
-      // Re-adding a checked item unchecks it and moves it back into active items.
-      existing.checked = false;
-      existing.name = trimmedName;
-      existing.category = category;
-      existing.addedAt = baseNow + offset++;
-      unchecked.push(existing);
-      freqUpdates.push({ name: trimmedName, category });
-      continue;
-    }
-
-    const created: CartItem = {
-      id: generateItemId(existingIds),
-      name: trimmedName,
-      category,
-      checked: false,
-      addedAt: baseNow + offset++,
-    };
-    state.items.push(created);
-    added.push(created);
-    freqUpdates.push({ name: trimmedName, category });
-  }
-
-  if (lastEcho !== undefined) {
-    state.lastEcho = lastEcho;
-  }
-
-  const nextState: CartState = {
-    ...state,
-    updatedAt: Date.now(),
-  };
-
-  const pipeline = redis.pipeline();
-  pipeline.set(stateKey(chatId), nextState);
-
-  if (freqUpdates.length > 0) {
-    const metaPayload: Record<string, string> = {};
-    for (const entry of freqUpdates) {
-      pipeline.zincrby(freqKey(chatId), 1, entry.name);
-      metaPayload[entry.name] = String(entry.category);
-    }
-    pipeline.hset(metaKey(chatId), metaPayload);
-  }
-
-  await pipeline.exec();
-
-  return {
-    state: nextState,
-    added,
-    unchecked,
-    skippedDuplicates,
-  };
+): Promise<ApplyCartMutationsResult> {
+  return applyCartMutations(chatId, { add: incoming, lastEcho });
 }
 
 export async function toggleItem(
   chatId: number,
   itemId: string
 ): Promise<ToggleItemResult> {
-  const state = await getState(chatId);
-  const target = state.items.find((item) => item.id === itemId);
-  if (!target) {
-    return { state, item: null };
-  }
-
-  target.checked = !target.checked;
-  const saved = await saveState(chatId, state);
-  return { state: saved, item: target };
-}
-
-export async function removeItems(
-  chatId: number,
-  itemIds: string[],
-  lastEcho?: string | null
-): Promise<RemoveItemsResult> {
-  const state = await getState(chatId);
-  const idSet = new Set(itemIds);
-  const removed: CartItem[] = [];
-  const remaining: CartItem[] = [];
-
-  for (const item of state.items) {
-    if (idSet.has(item.id)) {
-      removed.push(item);
-    } else {
-      remaining.push(item);
+  const { state, result } = await mutateState(chatId, (draft) => {
+    const target = draft.items.find((item) => item.id === itemId);
+    if (!target) {
+      return { changed: false, result: null as CartItem | null };
     }
-  }
+    target.checked = !target.checked;
+    draft.lastEcho = null;
+    return { changed: true, result: { ...target } };
+  });
 
-  state.items = remaining;
-  if (lastEcho !== undefined) {
-    state.lastEcho = lastEcho;
-  }
-
-  const saved = await saveState(chatId, state);
-  return { state: saved, removed };
-}
-
-export async function editItems(
-  chatId: number,
-  edits: EditItemInput[],
-  lastEcho?: string | null
-): Promise<EditItemsResult> {
-  const state = await getState(chatId);
-  const edited: Array<{ id: string; oldName: string; newName: string }> = [];
-  const metaUpdates: Record<string, string> = {};
-  const idsToDrop = new Set<string>();
-
-  for (const edit of edits) {
-    const trimmedNewName = edit.newName.trim();
-    if (!trimmedNewName) continue;
-
-    const target = state.items.find(
-      (item) => item.id === edit.id && !idsToDrop.has(item.id)
-    );
-    if (!target) continue;
-
-    const oldName = target.name;
-    if (oldName === trimmedNewName) continue;
-
-    const conflict = state.items.find(
-      (item) =>
-        item.id !== target.id &&
-        !idsToDrop.has(item.id) &&
-        normalizeName(item.name) === normalizeName(trimmedNewName)
-    );
-
-    if (conflict) {
-      if (!conflict.checked) {
-        // An active unchecked item with the new name already exists; drop the renamed duplicate.
-        idsToDrop.add(target.id);
-        edited.push({ id: target.id, oldName, newName: trimmedNewName });
-        continue;
-      }
-      // Conflict is checked; drop the old checked copy and keep the renamed item.
-      idsToDrop.add(conflict.id);
-    }
-
-    target.name = trimmedNewName;
-    edited.push({ id: target.id, oldName, newName: trimmedNewName });
-    metaUpdates[trimmedNewName] = String(target.category);
-  }
-
-  if (idsToDrop.size > 0) {
-    state.items = state.items.filter((item) => !idsToDrop.has(item.id));
-  }
-
-  if (lastEcho !== undefined) {
-    state.lastEcho = lastEcho;
-  }
-
-  const nextState: CartState = {
-    ...state,
-    updatedAt: Date.now(),
-  };
-
-  const pipeline = redis.pipeline();
-  pipeline.set(stateKey(chatId), nextState);
-  if (Object.keys(metaUpdates).length > 0) {
-    pipeline.hset(metaKey(chatId), metaUpdates);
-  }
-  await pipeline.exec();
-
-  return { state: nextState, edited };
+  return { state, item: result };
 }
 
 export async function cleanChecked(chatId: number): Promise<CleanCheckedResult> {
-  const state = await getState(chatId);
-  const before = state.items.length;
-  state.items = state.items.filter((item) => !item.checked);
-  const removedCount = before - state.items.length;
+  const { state, result } = await mutateState(chatId, (draft) => {
+    const before = draft.items.length;
+    draft.items = draft.items.filter((item) => !item.checked);
+    const removedCount = before - draft.items.length;
+    if (removedCount === 0) {
+      return { changed: false, result: 0 };
+    }
+    draft.lastEcho = null;
+    return { changed: true, result: removedCount };
+  });
 
-  const saved = await saveState(chatId, state);
-  return { state: saved, removedCount };
+  return { state, removedCount: result };
 }
 
 export async function clearWithBackup(
   chatId: number
 ): Promise<ClearWithBackupResult> {
-  const state = await getState(chatId);
-  const backedUpCount = state.items.length;
+  const { state, result: previousItems } = await mutateState(chatId, (draft) => {
+    if (draft.items.length === 0) {
+      return { changed: false, result: [] as CartItem[] };
+    }
+    const snapshot = draft.items.map((item) => ({ ...item }));
+    draft.items = [];
+    draft.lastEcho = null;
+    return { changed: true, result: snapshot };
+  });
 
-  const nextState: CartState = {
-    ...state,
-    items: [],
-    lastEcho: null,
-    updatedAt: Date.now(),
-  };
-
-  const pipeline = redis.pipeline();
-  if (backedUpCount > 0) {
-    pipeline.set(backupKey(chatId), state.items, { ex: BACKUP_TTL_SECONDS });
+  if (previousItems.length > 0) {
+    await redis.set(backupKey(chatId), previousItems, {
+      ex: BACKUP_TTL_SECONDS,
+    });
   }
-  pipeline.set(stateKey(chatId), nextState);
-  await pipeline.exec();
 
-  return { state: nextState, backedUpCount };
+  return { state, backedUpCount: previousItems.length };
 }
 
 export async function restoreBackup(chatId: number): Promise<RestoreBackupResult> {
-  const [state, backup] = await Promise.all([
-    getState(chatId),
-    redis.get<CartItem[]>(backupKey(chatId)),
-  ]);
+  const rawBackup = await redis.get<unknown>(backupKey(chatId));
+  const backupItems = Array.isArray(rawBackup)
+    ? rawBackup
+        .map(migrateItem)
+        .filter((item): item is CartItem => item !== null)
+    : [];
 
-  if (!Array.isArray(backup) || backup.length === 0) {
-    return { state, restored: false };
+  if (backupItems.length === 0) {
+    const state = await getState(chatId);
+    return { state, restored: false, reason: "empty_backup" };
   }
 
-  const nextState: CartState = {
-    ...state,
-    items: backup,
-    lastEcho: null,
-    updatedAt: Date.now(),
+  const { state, result } = await mutateState<{
+    restored: boolean;
+    reason?: "not_empty";
+  }>(chatId, (draft) => {
+    if (draft.items.length > 0) {
+      return {
+        changed: false,
+        result: { restored: false, reason: "not_empty" },
+      };
+    }
+
+    draft.items = backupItems.slice(0, MAX_CART_ITEMS);
+    draft.lastEcho = null;
+    return {
+      changed: true,
+      result: { restored: true },
+    };
+  });
+
+  if (result.restored) {
+    await redis.del(backupKey(chatId));
+  }
+
+  return { state, restored: result.restored, reason: result.reason };
+}
+
+function parseMetaEntry(
+  rawValue: unknown,
+  fallbackName: string
+): StoredMetaEntry {
+  if (rawValue && typeof rawValue === "object") {
+    const obj = rawValue as Record<string, unknown>;
+    const name =
+      typeof obj.name === "string" && obj.name.trim()
+        ? obj.name.trim()
+        : fallbackName;
+    const resolved = resolveCatalogMeta(name, obj.department ?? obj.category, obj.emoji);
+    return { name, department: resolved.department, emoji: resolved.emoji };
+  }
+
+  if (typeof rawValue === "string") {
+    const trimmed = rawValue.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        const name =
+          typeof parsed.name === "string" && parsed.name.trim()
+            ? parsed.name.trim()
+            : fallbackName;
+        const resolved = resolveCatalogMeta(
+          name,
+          parsed.department ?? parsed.category,
+          parsed.emoji
+        );
+        return { name, department: resolved.department, emoji: resolved.emoji };
+      } catch {
+        // Fall through to legacy string category handling.
+      }
+    }
+    const resolved = resolveCatalogMeta(fallbackName, trimmed);
+    return {
+      name: fallbackName,
+      department: resolved.department,
+      emoji: resolved.emoji,
+    };
+  }
+
+  const resolved = resolveCatalogMeta(fallbackName, rawValue);
+  return {
+    name: fallbackName,
+    department: resolved.department,
+    emoji: resolved.emoji,
   };
-
-  const pipeline = redis.pipeline();
-  pipeline.set(stateKey(chatId), nextState);
-  pipeline.del(backupKey(chatId));
-  await pipeline.exec();
-
-  return { state: nextState, restored: true };
 }
 
 export async function getFrequentItems(
@@ -367,31 +672,46 @@ export async function getFrequentItems(
   const activeUnchecked = new Set(
     state.items
       .filter((item) => !item.checked)
-      .map((item) => normalizeName(item.name))
+      .map((item) => normalizeCatalogKey(item.name))
   );
 
   const fetchCount = Math.max(limit + activeUnchecked.size + 10, 40);
-  const [rankedNames, metaMap] = await Promise.all([
+  const [rankedMembers, metaMap] = await Promise.all([
     redis.zrange<string[]>(freqKey(chatId), 0, fetchCount - 1, { rev: true }),
-    redis.hgetall<Record<string, string | number>>(metaKey(chatId)),
+    redis.hgetall<Record<string, unknown>>(metaKey(chatId)),
   ]);
 
-  if (!Array.isArray(rankedNames) || rankedNames.length === 0) {
+  if (!Array.isArray(rankedMembers) || rankedMembers.length === 0) {
     return [];
   }
 
   const result: FrequentItem[] = [];
   const seen = new Set<string>();
 
-  for (const rawName of rankedNames) {
-    const name = String(rawName).trim();
-    if (!name) continue;
-    const key = normalizeName(name);
-    if (activeUnchecked.has(key) || seen.has(key)) continue;
-    seen.add(key);
+  for (const rawMember of rankedMembers) {
+    const memberStr = String(rawMember).trim();
+    if (!memberStr) continue;
 
-    const category = toCategory(metaMap?.[name]);
-    result.push({ name, category });
+    // Support both new `i:<normalized>` keys and legacy unprefixed keys.
+    const isPrefixed = memberStr.startsWith("i:");
+    const rawFallbackName = isPrefixed ? memberStr.slice(2) : memberStr;
+    const rawMeta = metaMap?.[memberStr] ?? metaMap?.[rawFallbackName];
+    const fallbackDisplay =
+      rawFallbackName.length > 0
+        ? rawFallbackName[0].toUpperCase() + rawFallbackName.slice(1)
+        : "";
+    const entry = parseMetaEntry(rawMeta, fallbackDisplay);
+    if (!entry.name) continue;
+
+    const normKey = normalizeCatalogKey(entry.name);
+    if (activeUnchecked.has(normKey) || seen.has(normKey)) continue;
+    seen.add(normKey);
+
+    result.push({
+      name: entry.name,
+      department: entry.department,
+      emoji: entry.emoji,
+    });
     if (result.length >= limit) break;
   }
 
@@ -410,11 +730,27 @@ export async function getPicker(
   chatId: number,
   userId: number
 ): Promise<PickerSession | null> {
-  const session = await redis.get<PickerSession>(pickerKey(chatId, userId));
-  if (!session || typeof session !== "object" || !Array.isArray(session.options)) {
+  const raw = await redis.get<unknown>(pickerKey(chatId, userId));
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    (obj.mode !== "frequent" && obj.mode !== "recipe") ||
+    typeof obj.title !== "string" ||
+    !Array.isArray(obj.options)
+  ) {
     return null;
   }
-  return session;
+
+  const options = obj.options
+    .map(migratePickerOption)
+    .filter((opt): opt is PickerOption => opt !== null);
+
+  return {
+    mode: obj.mode,
+    title: obj.title,
+    messageId: typeof obj.messageId === "number" ? obj.messageId : undefined,
+    options,
+  };
 }
 
 export async function deletePicker(

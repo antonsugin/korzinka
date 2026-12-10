@@ -174,3 +174,31 @@
 
 ### Notes & Follow-ups
 - User completed the live test and noted several UX improvements planned for the next iteration (pending independent code audit after Stage 2 before starting Stage 3).
+
+---
+
+## Stage 3: Audit Hardening, UX v2 (Department Folders & Catalog), Photo-to-List & Recipe Picker
+
+### Created / Modified Files
+- `SPEC.md` & `TASKS.md` — updated architecture for UX v2 (customizable catalog, folder-based navigation, single auto-bumped list without pinning), Stage 2 audit fixes, and Stage 4 webhook requirements (`bot.init()`, `waitUntil(...catch(redactedLog))`, `crypto.timingSafeEqual`, explicit `maxDuration`, `allowed_updates`).
+- `config/catalog.json` — customizable 7-department store catalog (`produce`, `bakery`, `dairy`, `pasta_grains`, `spices_pantry`, `frozen_other`, `household`) plus starter RU/EN item-level `{ department, emoji }` overrides.
+- `src/catalog.ts` — Zod validation of `config/catalog.json`, dynamic department prompt guide, graceful legacy `1..6` numeric category migration, and override-priority `resolveCatalogMeta`.
+- `src/utils/redact.ts` — centralized `redactSecrets`, `formatSafeError`, and `isMessageNotModifiedError`; routed across all loggers (`createBot.ts`, `input.ts`, `ai/index.ts`, `ai/gemini.ts`, `ai/groq.ts`, `dev.ts`).
+- `src/config.ts` — added `/^[A-Za-z0-9_-]{1,256}$/` validation for `WEBHOOK_SECRET_TOKEN`.
+- `src/storage/types.ts` & `src/storage/cartRepo.ts` — replaced numeric `category` with `department` + `emoji` (migrating legacy Redis items on read), added `version`-based Lua CAS (`mutateState`, up to 5 retries), moved active list message ID to separate `cart:{chatId}:listMsgId`, added single atomic `applyCartMutations`, switched multi-key writes to `redis.multi()`, guarded `restoreBackup` against non-empty lists (`reason: "not_empty"`), prefixed `freq`/`meta` keys with `i:` (storing `{ name, department, emoji }` in `meta`, transferring `freq` score on rename, trimming to top 100), enforced 80-item cap, and added `messageId` to `PickerSession`.
+- `src/ai/types.ts`, `src/ai/prompt.ts`, `src/ai/gemini.ts`, `src/ai/groq.ts`, `src/ai/index.ts` — dynamic catalog department IDs + individual Unicode emojis, hardened Zod schema with defaults/coercion/caps and intent/recipe normalization, broad Gemini → Groq fallback on any non-`UnsupportedMediaError` failure for `audio`/`text`, 180s Redis cooldown (`ai:gemini:cooldown`) on Gemini timeout/`429`/`503`, and shared 22s overall deadline.
+- `src/bot/ui/renderList.ts` & `src/bot/ui/renderPicker.ts` — removed pinning; implemented single auto-bumped bottom list (`bumpListMessage`), folder-based views (`v:home`, `v:d:<deptId>`, `v:done`), 40-char button label truncation, and 50-button done view cap.
+- `src/bot/handlers/commands.ts` & `src/bot/handlers/callbacks.ts` — `try/finally` guaranteed `answerCallbackQuery`, stale list message replacement (`⏳ Этот список устарел — актуальный ниже.`), picker `messageId` verification, folder navigation + checkbox toggles (`t:<id>:<deptId|done>`), `a:freq`, `a:clean`, `a:clear`, and `a:undo`.
+- `src/bot/handlers/input.ts` — added `message:photo` handling (JPEG up to ~1280px + optional caption), 60s voice duration cap, `sendChatAction("typing")` + `👀`/`👍`/`🤷` reactions, `allow_sending_without_reply: true` on replies, and end-to-end `intent === "recipe"` picker flow.
+- `scripts/test-ai-text.ts` — updated 4-case AI test runner to validate catalog departments, individual emojis, and overrides (`лингвини` → `pasta_grains` + `🍝`), skipping direct Gemini calls when `ai:gemini:cooldown` is active.
+
+### Commands Run & Verification Outputs
+1. `npx tsc --noEmit`
+   - Result: Exit code `0` (zero TypeScript errors).
+2. Isolated live `cartRepo` v2 verification against Upstash Redis (temporary synthetic chat ID, all keys cleaned up in `finally`):
+   - Result: **PASS** — verified legacy `1..6` migration, concurrent Lua CAS `toggleItem` calls (`version` incremented cleanly with no lost writes), atomic `applyCartMutations`, `i:`-prefixed `freq`/`meta` with numeric item name `"123"` + rename score transfer, `restoreBackup` non-empty guard, `listMsgId`, and `PickerSession.messageId`.
+3. `npx tsx scripts/test-ai-text.ts`
+   - **`GroqProvider` (`openai/gpt-oss-120b`):** **4/4 PASS** (avg latency **1,608 ms**), verifying bilingual preservation, synonym merging, Russian priority rename, checked item uncheck, catalog overrides (`Лингвини` → `pasta_grains`/`🍝`), and Olivier salad recipe with individual emojis.
+   - **`GeminiProvider` (`gemini-3.5-flash`):** **3/4 PASS** (avg latency **4,785 ms**; `case-1` 4,103 ms, `case-2` 6,791 ms, `case-4` 3,461 ms; `case-3` hit the 8,003 ms timeout).
+4. Live group chat verification via `npm run dev`:
+   - User ran and confirmed live testing across voice (`gemini` + cooldown fallback and `groq` live OGG upload), department folders + checkboxes + `Частые` + `Undo`, photo-to-list, and recipe picker (`all good`).

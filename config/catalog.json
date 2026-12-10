@@ -1,0 +1,85 @@
+{
+  "departments": [
+    {
+      "id": "produce",
+      "name": "Овощи и фрукты",
+      "emoji": "🥬",
+      "order": 1,
+      "hints": "vegetables, fruits, fresh herbs, berries, mushrooms, salad greens"
+    },
+    {
+      "id": "bakery",
+      "name": "Хлеб и выпечка",
+      "emoji": "🍞",
+      "order": 2,
+      "hints": "bread, pastries, buns, pita, baguette, tortillas, lavash"
+    },
+    {
+      "id": "dairy",
+      "name": "Молочка и сыры",
+      "emoji": "🥛",
+      "order": 3,
+      "hints": "milk, oat milk, cheese, mozzarella, butter, yogurt, sour cream, cottage cheese, eggs"
+    },
+    {
+      "id": "pasta_grains",
+      "name": "Крупы и паста",
+      "emoji": "🍝",
+      "order": 4,
+      "hints": "pasta, spaghetti, linguine, penne, macaroni, noodles, rice, buckwheat, oats, quinoa, cereals, flour"
+    },
+    {
+      "id": "spices_pantry",
+      "name": "Специи и бакалея",
+      "emoji": "🧂",
+      "order": 5,
+      "hints": "salt, pepper, spices, herbs dried, oils, vinegar, sauces, mayonnaise, canned goods, tea, coffee, drinks, snacks, nuts, sugar"
+    },
+    {
+      "id": "frozen_other",
+      "name": "Заморозка и прочее",
+      "emoji": "❄️",
+      "order": 6,
+      "hints": "frozen vegetables, ice cream, dumplings, tofu, prepared foods, deli, sausage, meat, fish, other edibles"
+    },
+    {
+      "id": "household",
+      "name": "Бытовое",
+      "emoji": "🧴",
+      "order": 7,
+      "hints": "paper towels, toilet paper, trash bags, dish soap, detergent, sponges, personal care, hygiene"
+    }
+  ],
+  "overrides": {
+    "лингвини": { "department": "pasta_grains", "emoji": "🍝" },
+    "linguine": { "department": "pasta_grains", "emoji": "🍝" },
+    "пенне": { "department": "pasta_grains", "emoji": "🍝" },
+    "penne": { "department": "pasta_grains", "emoji": "🍝" },
+    "макароны": { "department": "pasta_grains", "emoji": "🍝" },
+    "спагетти": { "department": "pasta_grains", "emoji": "🍝" },
+    "spaghetti": { "department": "pasta_grains", "emoji": "🍝" },
+    "pasta": { "department": "pasta_grains", "emoji": "🍝" },
+    "гречка": { "department": "pasta_grains", "emoji": "🌾" },
+    "помидоры": { "department": "produce", "emoji": "🍅" },
+    "tomatoes": { "department": "produce", "emoji": "🍅" },
+    "бананы": { "department": "produce", "emoji": "🍌" },
+    "bananas": { "department": "produce", "emoji": "🍌" },
+    "картошка": { "department": "produce", "emoji": "🥔" },
+    "картофель": { "department": "produce", "emoji": "🥔" },
+    "potatoes": { "department": "produce", "emoji": "🥔" },
+    "яблоки": { "department": "produce", "emoji": "🍎" },
+    "apples": { "department": "produce", "emoji": "🍎" },
+    "моцарелла": { "department": "dairy", "emoji": "🧀" },
+    "mozzarella": { "department": "dairy", "emoji": "🧀" },
+    "молоко": { "department": "dairy", "emoji": "🥛" },
+    "milk": { "department": "dairy", "emoji": "🥛" },
+    "яйца": { "department": "dairy", "emoji": "🥚" },
+    "eggs": { "department": "dairy", "emoji": "🥚" },
+    "соль": { "department": "spices_pantry", "emoji": "🧂" },
+    "salt": { "department": "spices_pantry", "emoji": "🧂" },
+    "перец": { "department": "spices_pantry", "emoji": "🌶️" },
+    "pepper": { "department": "spices_pantry", "emoji": "🌶️" },
+    "хлеб": { "department": "bakery", "emoji": "🍞" },
+    "bread": { "department": "bakery", "emoji": "🍞" }
+  }
+}

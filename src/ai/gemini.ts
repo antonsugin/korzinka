@@ -1,12 +1,15 @@
 import { GoogleGenAI, Type, type Schema } from "@google/genai";
+import { DEPARTMENT_IDS } from "../catalog.js";
 import { config } from "../config.js";
+import { formatSafeError } from "../utils/redact.js";
 import {
   buildMediaUserPrompt,
   buildTextUserPrompt,
   SYSTEM_PROMPT,
 } from "./prompt.js";
 import {
-  isTransientAiError,
+  extractStatusCode,
+  isTimeoutError,
   parseAndValidateResult,
   TransientAiError,
   type ParseInput,
@@ -22,9 +25,10 @@ const itemSchema: Schema = {
   type: Type.OBJECT,
   properties: {
     name: { type: Type.STRING },
-    category: { type: Type.INTEGER },
+    department: { type: Type.STRING, enum: [...DEPARTMENT_IDS] },
+    emoji: { type: Type.STRING },
   },
-  required: ["name", "category"],
+  required: ["name", "department", "emoji"],
 };
 
 const parseResultResponseSchema: Schema = {
@@ -69,18 +73,15 @@ const parseResultResponseSchema: Schema = {
   required: ["intent", "add", "removeIds", "editItems", "recipe"],
 };
 
-function sanitizeGeminiError(err: unknown, apiKey: string): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return apiKey ? raw.split(apiKey).join("[REDACTED]") : raw;
-}
-
 function is503Error(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.name === "TimeoutError" || err.name === "AbortError") return false;
-  const withStatus = err as Error & { status?: unknown };
-  if (withStatus.status === 503) return true;
-  const msg = err.message.toLowerCase();
-  return msg.includes("503") || msg.includes("unavailable");
+  if (isTimeoutError(err)) return false;
+  const status = extractStatusCode(err);
+  if (status === 503) return true;
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return msg.includes("503") || msg.includes("unavailable");
+  }
+  return false;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -90,22 +91,28 @@ function sleep(ms: number): Promise<void> {
 export class GeminiProvider implements VoiceParser {
   public readonly name = "gemini";
   private readonly ai: GoogleGenAI;
-  private readonly apiKey: string;
   private readonly model: string;
 
   constructor(options?: { apiKey?: string; model?: string }) {
-    this.apiKey = options?.apiKey ?? config.GEMINI_API_KEY;
+    const apiKey = options?.apiKey ?? config.GEMINI_API_KEY;
     this.model = options?.model ?? config.GEMINI_MODEL;
-    this.ai = new GoogleGenAI({ apiKey: this.apiKey });
+    this.ai = new GoogleGenAI({ apiKey });
   }
 
   public async parse(input: ParseInput): Promise<ParseResult> {
     const parts = this.buildParts(input);
-    const timeoutMs =
+    const baseTimeoutMs =
       input.media.kind === "image" ? IMAGE_TIMEOUT_MS : AUDIO_TEXT_TIMEOUT_MS;
 
     let lastError: unknown;
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const timeoutMs = this.computeAttemptTimeout(baseTimeoutMs, input.deadlineAt);
+      if (timeoutMs <= 0) {
+        throw new TransientAiError("Gemini skipped: shared AI deadline exceeded", {
+          isTimeout: true,
+        });
+      }
+
       try {
         const response = await this.ai.models.generateContent({
           model: this.model,
@@ -129,23 +136,37 @@ export class GeminiProvider implements VoiceParser {
       } catch (err) {
         lastError = err;
         if (attempt === 1 && is503Error(err)) {
-          await sleep(RETRY_DELAY_MS);
-          continue;
+          const remaining = input.deadlineAt
+            ? input.deadlineAt - Date.now()
+            : baseTimeoutMs;
+          if (remaining > RETRY_DELAY_MS + 1_000) {
+            await sleep(RETRY_DELAY_MS);
+            continue;
+          }
         }
         break;
       }
     }
 
-    const sanitized = sanitizeGeminiError(lastError, this.apiKey);
-    if (isTransientAiError(lastError)) {
-      const status =
-        lastError instanceof Error &&
-        typeof (lastError as Error & { status?: unknown }).status === "number"
-          ? ((lastError as Error & { status?: number }).status)
-          : undefined;
-      throw new TransientAiError(`Gemini transient error: ${sanitized}`, status);
+    const sanitized = formatSafeError(lastError);
+    const statusCode = extractStatusCode(lastError);
+    const timedOut = isTimeoutError(lastError);
+
+    if (timedOut || statusCode === 503 || statusCode === 429 || statusCode === 408) {
+      throw new TransientAiError(`Gemini transient error: ${sanitized}`, {
+        statusCode,
+        isTimeout: timedOut,
+      });
     }
     throw new Error(`Gemini request failed: ${sanitized}`);
+  }
+
+  private computeAttemptTimeout(
+    baseTimeoutMs: number,
+    deadlineAt?: number
+  ): number {
+    if (deadlineAt === undefined) return baseTimeoutMs;
+    return Math.min(baseTimeoutMs, deadlineAt - Date.now());
   }
 
   private buildParts(
@@ -156,8 +177,9 @@ export class GeminiProvider implements VoiceParser {
       return [{ text: buildTextUserPrompt(media.text, currentItems) }];
     }
 
+    const caption = media.kind === "image" ? media.caption : undefined;
     return [
-      { text: buildMediaUserPrompt(media.kind, currentItems) },
+      { text: buildMediaUserPrompt(media.kind, currentItems, caption) },
       {
         inlineData: {
           mimeType: media.mimeType,

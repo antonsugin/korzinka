@@ -1,11 +1,11 @@
 # SPEC.md — Technical Specification for `korzinka` Telegram Bot
 
 ## 1. Purpose
-A family Telegram bot for managing a shared grocery list inside a group chat.
+A family Telegram bot for managing a shared grocery list inside a dedicated shopping group chat.
 Core user flows:
-- Add items via voice (mixed Russian + English code-switching in a single utterance), text, or photo.
-- Interactive checkboxes inside a single pinned message: checked items switch to `✅` and move to the bottom under a divider.
-- Silent sorting of unchecked items by supermarket department (emoji + aisle order).
+- Add, remove, or rename items via voice (mixed Russian + English code-switching in a single utterance), text, or photo (with optional caption).
+- Single auto-bumped live list at the bottom of the chat (no message pinning): previous list message is deleted and a fresh list with the latest echo is sent at the bottom on cart updates.
+- Folder-based supermarket department navigation (driven by customizable `config/catalog.json`): main view lists only active departments with item counts; tapping a department opens its checkboxes, and checked items move under a local divider and into a global `✅ Куплено` view.
 - Quick item selection from frequent purchases and dish-to-ingredients lookup via one shared checkbox picker UI.
 - 100% free serverless stack ($0 forever, no credit card required).
 
@@ -14,9 +14,11 @@ Core user flows:
   - Local development: long polling (`src/dev.ts`).
   - Production: Vercel Serverless Function (`api/webhook.ts`) via Telegram Webhook.
 - **Database:** `@upstash/redis` (HTTP REST API; no SQL migrations or connection pools).
-- **AI Layer:** unified `VoiceParser` interface with two providers:
-  - `GeminiProvider` (default, `@google/genai`) — direct multimodal parsing of audio (`.ogg`), images, and text returning strict JSON.
-  - `GroqProvider` (fallback) — `whisper-large-v3-turbo` for audio transcription + `openai/gpt-oss-120b` for text-to-JSON parsing (for photos, return a clean message advising Gemini or use an available vision model).
+- **Customizable Catalog:** `config/catalog.json` + `src/catalog.ts` (Zod-validated departments and item-level `{ department, emoji }` overrides).
+- **AI Layer:** unified `VoiceParser` interface with two providers and resilient fallback:
+  - `GeminiProvider` (default, `@google/genai`) — direct multimodal parsing of audio (`.ogg`), images (`image/jpeg`), and text returning strict JSON (`thinkingConfig: { thinkingBudget: 0 }`, 8s audio/text timeout, 12s image timeout, 1 retry on immediate 503).
+  - `GroqProvider` (fallback) — `whisper-large-v3-turbo` for audio transcription + `openai/gpt-oss-120b` for text-to-JSON parsing (for photos, throws `UnsupportedMediaError` advising Gemini).
+  - `FallbackVoiceParser` (`src/ai/index.ts`) — on ANY Gemini failure for audio/text (except `UnsupportedMediaError`), automatically falls back to Groq; sets a 180s Redis cooldown (`ai:gemini:cooldown`) on Gemini timeout, `429`, or `503` so subsequent audio/text requests route straight to Groq; enforces a 22s shared overall deadline across primary + fallback.
   - Switchable via `AI_PROVIDER=gemini|groq` in `.env`.
 
 ## 3. Repository Structure
@@ -25,11 +27,14 @@ Core user flows:
     ├── SPEC.md
     ├── TASKS.md
     ├── REPORT.md
+    ├── README.md
     ├── .env.example
     ├── .gitignore
     ├── package.json
     ├── tsconfig.json
     ├── vercel.json
+    ├── config/
+    │   └── catalog.json
     ├── api/
     │   └── webhook.ts
     ├── scripts/
@@ -38,7 +43,10 @@ Core user flows:
     │   └── set-webhook.ts
     └── src/
         ├── config.ts
+        ├── catalog.ts
         ├── dev.ts
+        ├── utils/
+        │   └── redact.ts
         ├── ai/
         │   ├── types.ts
         │   ├── prompt.ts
@@ -60,54 +68,64 @@ Core user flows:
                 └── callbacks.ts
 
 ## 4. Security & Idempotency
-1. **Webhook Secret:** `api/webhook.ts` MUST verify that the `x-telegram-bot-api-secret-token` header exactly matches `WEBHOOK_SECRET_TOKEN`. Return `401 Unauthorized` immediately on mismatch.
+1. **Webhook Secret:** `WEBHOOK_SECRET_TOKEN` MUST match `/^[A-Za-z0-9_-]{1,256}$/`. `api/webhook.ts` MUST verify `x-telegram-bot-api-secret-token` using `crypto.timingSafeEqual` and return `401 Unauthorized` immediately on mismatch.
 2. **Chat Allowlist:** middleware in `createBot.ts` checks `ctx.chat?.id` against `ALLOWED_CHAT_IDS` (parsed number array from `.env`). Silently ignore updates from any unlisted chat.
 3. **Update Deduplication (`update_id`):** before processing an update, perform an atomic Redis write:
    `SET dedup:update:{updateId} "1" NX EX 300`.
    If the key already exists, drop the update immediately (prevents duplicate items on Telegram webhook retries).
-4. **Vercel `waitUntil`:** in `api/webhook.ts`, after validating the secret token and parsing JSON, wrap `bot.handleUpdate(update)` inside `waitUntil(...)` from `@vercel/functions` and return HTTP `200 OK` immediately. This avoids Telegram webhook timeouts during 2–4s AI calls without Vercel freezing execution mid-flight.
+4. **Vercel `waitUntil` & `bot.init()`:** in `api/webhook.ts`, initialize the bot via `await bot.init()` before `handleUpdate`, wrap `bot.handleUpdate(update).catch(redactedLog)` inside `waitUntil(...)` from `@vercel/functions`, configure explicit `maxDuration` in `vercel.json`, and return HTTP `200 OK` immediately.
+5. **Secret Redaction:** all logs route through `src/utils/redact.ts` so tokens, API keys, and chat IDs are never printed to stdout/stderr.
 
 ## 5. Upstash Redis Key Schema
 - `dedup:update:{updateId}` — string `"1"`, TTL 300s.
-- `cart:{chatId}:state` — JSON `CartState`:
-  - `pinnedMessageId: number | null`
-  - `items: CartItem[]`
+- `ai:gemini:cooldown` — string `"1"`, TTL 180s. Set when Gemini times out or returns HTTP `429` / `503`.
+- `cart:{chatId}:listMsgId` — integer message ID of the single active list message at the bottom of the chat (stored separately from `CartState` to prevent race conditions).
+- `cart:{chatId}:state` — JSON `CartState` (mutated atomically via optimistic locking `version` + Redis Lua `EVAL`, up to 5 retries):
+  - `version: number`
+  - `items: CartItem[]` (capped at 80 active items)
   - `lastEcho: string | null`
   - `updatedAt: number`
   Where `CartItem`:
   - `id: string` (random 6-char `[a-z0-9]` ID for compact `callback_data`)
   - `name: string` (display name)
-  - `category: 1 | 2 | 3 | 4 | 5 | 6`
+  - `department: string` (catalog department ID matching `/^[a-z0-9_]{1,20}$/`)
+  - `emoji: string` (individual Unicode emoji resolved via catalog override → AI emoji → department fallback)
   - `checked: boolean`
   - `addedAt: number` (Unix timestamp in ms)
-- `cart:{chatId}:backup` — JSON `CartItem[]`, TTL 86400s (24 hours). Saved prior to full list clear for `Undo`.
-- `cart:{chatId}:freq` — Redis Sorted Set (`ZINCRBY` by +1 per item `name` each time it is added).
-- `cart:{chatId}:meta` — Redis Hash (`HSET`, field = `name`, value = `category` as `"1"`..`"6"`), enabling the frequent-items picker to show emojis and departments without calling AI.
+  *(Legacy items stored with numeric `category: 1..6` are migrated gracefully on read via `src/catalog.ts`.)*
+- `cart:{chatId}:backup` — JSON `CartItem[]`, TTL 86400s (24 hours). Saved prior to full list clear for `Undo`. `restoreBackup` refuses restore if the active list is non-empty.
+- `cart:{chatId}:freq` — Redis Sorted Set (`ZINCRBY` by +1 using normalized lowercase keys prefixed with `i:`, trimmed to top 100 entries via `ZREMRANGEBYRANK`; score transferred on rename).
+- `cart:{chatId}:meta` — Redis Hash (`HSET`, field = `i:<lowercase>`, value = JSON `{ name, department, emoji }`), enabling the frequent-items picker without calling AI and preventing Upstash auto-deserialization bugs on numeric item names.
 - `cart:{chatId}:picker:{userId}` — JSON `PickerSession`, TTL 900s (15 minutes):
   - `mode: "frequent" | "recipe"`
   - `title: string`
-  - `options: Array<{ name: string, category: 1|2|3|4|5|6, selected: boolean }>`
+  - `messageId?: number` (bound to the sent picker message to prevent stale picker clicks)
+  - `options: Array<{ name: string, department: string, emoji: string, selected: boolean }>`
 
-## 6. Store Departments & Sorting
-Unchecked items (`checked: false`) are always sorted by `category` ascending (1 → 6), and within the same department by `addedAt` ascending. Do NOT insert separate department header buttons (keeps the list compact on mobile).
-1. `🥬` — Produce (vegetables, fruits, herbs, berries, mushrooms)
-2. `🍞` — Bakery (bread, pastries, pita, buns)
-3. `🥛` — Dairy, cheese, butter, eggs
-4. `🥫` — Pantry & dry goods (grains, pasta, canned goods, spices, sauces, tea, coffee, drinks, snacks)
-5. `❄️` — Frozen, tofu, prepared foods, and other edibles
-6. `🧴` — Household supplies, paper goods, bags, personal care
+## 6. Store Departments & Customizable Catalog (`config/catalog.json`)
+`config/catalog.json` defines:
+1. `departments`: ordered array of `{ id, name, emoji, order, hints }`:
+   1. `produce` — `🥬` Овощи и фрукты
+   2. `bakery` — `🍞` Хлеб и выпечка
+   3. `dairy` — `🥛` Молочка и сыры
+   4. `pasta_grains` — `🍝` Крупы и паста
+   5. `spices_pantry` — `🧂` Специи и бакалея
+   6. `frozen_other` — `❄️` Заморозка и прочее
+   7. `household` — `🧴` Бытовое
+2. `overrides`: map of normalized lowercase item names (RU & EN) → `{ department, emoji }`. Overrides ALWAYS take priority over AI-assigned department/emoji.
 
 ## 7. AI Contract (`VoiceParser`) & Language Rules
 ### Input: `ParseInput`
-- `media`: `{ kind: "audio", buffer: Buffer, mimeType: string }` | `{ kind: "image", buffer: Buffer, mimeType: string }` | `{ kind: "text", text: string }`
+- `media`: `{ kind: "audio", buffer: Buffer, mimeType: string }` | `{ kind: "image", buffer: Buffer, mimeType: string, caption?: string }` | `{ kind: "text", text: string }`
 - `currentItems`: `Array<{ id: string, name: string, checked: boolean }>`
+- `deadlineAt?: number` (shared 22s overall deadline timestamp across primary + fallback)
 
-### Output: `ParseResult` (strictly validated with Zod)
+### Output: `ParseResult` (resilient Zod validation)
 - `intent`: `"update_cart" | "recipe"`
-- `add`: `Array<{ name: string, category: 1|2|3|4|5|6 }>` (for `update_cart`)
-- `removeIds`: `string[]` (IDs from `currentItems` when the user asks to remove/delete items)
-- `editItems`: `Array<{ id: string, newName: string }>` (when the user asks to rename/update an existing item)
-- `recipe`: `{ dishName: string, ingredients: Array<{ name: string, category: 1|2|3|4|5|6 }> } | null` (only when `intent === "recipe"`)
+- `add`: `Array<{ name: string, department: string, emoji: string }>` (max 50)
+- `removeIds`: `string[]` (max 50)
+- `editItems`: `Array<{ id: string, newName: string }>` (max 50)
+- `recipe`: `{ dishName: string, ingredients: Array<{ name: string, department: string, emoji: string }> } | null`
 
 ### Mandatory System Prompt Rules
 1. **Language Preservation (Code-Switching):**
@@ -118,42 +136,58 @@ Unchecked items (`checked: false`) are always sorted by `category` ascending (1 
    - If synonyms or a Russian–English pair for the same product appear in one utterance (e.g., `"помидоры"`, `"томаты"`, `"tomatoes"`), merge them into ONE item in **Russian** (`Помидоры`).
    - If an item already exists in `currentItems` (in either language, e.g., `Помидоры` or `Tomatoes`) and the user mentions it again:
      - If it is currently unchecked (`checked: false`) — do not create a duplicate. If the existing item is in English (`Tomatoes`) and the user said Russian (`помидоры`), emit an entry in `editItems` to switch it to Russian (`Помидоры`).
-     - If it is currently checked (`checked: true`) — include it in `add` using the canonical name (Russian on conflict); the repository will uncheck it and move it back to the top.
-3. **Quantities:** no dedicated weight/unit logic. If the user explicitly says a quantity (e.g., `"2 пачки творога"`), keep it as part of `name`; never invent quantities on your own.
-4. **Recipes:** set `intent: "recipe"` ONLY when the user clearly wants to cook a dish or asks for ingredients (e.g., `"хочу салат оливье"`, `"что нужно на борщ"`, `"ingredients for guacamole"`). Buying a single ready-made item (`"купи салат"`, `"buy soup"`) is `update_cart`. Return recipe ingredients in the language of the request (Russian for Russian requests).
+     - If it is currently checked (`checked: true`) — include it in `add` using the canonical name (Russian on conflict); the repository will uncheck it and move it back to active items.
+3. **Individual Emojis & Dynamic Departments:**
+   - Assign `department` using ONLY the department IDs dynamically generated from `config/catalog.json`.
+   - Assign a single relevant Unicode `emoji` per item (e.g., `🍅` for Помидоры, `🍌` for Bananas, `🥛` for Молоко).
+4. **Quantities:** no dedicated weight/unit logic. If the user explicitly says a quantity (e.g., `"2 пачки творога"`), keep it as part of `name`; never invent quantities on your own.
+5. **Recipes:** set `intent: "recipe"` ONLY when the user clearly wants to cook a dish or asks for ingredients (e.g., `"хочу салат оливье"`, `"что нужно на борщ"`, `"ingredients for guacamole"`). Buying a single ready-made item (`"купи салат"`, `"buy soup"`) is `update_cart`. Return recipe ingredients in the language of the request (Russian for Russian requests).
 
-## 8. Telegram UI & `callback_data`
-NOTE: Telegram enforces a hard 64-byte limit on `callback_data`. NEVER put item names inside `callback_data`; use only short codes and item IDs.
+## 8. Telegram UI (UX v2) & `callback_data`
+NOTE: Telegram enforces a hard 64-byte limit on `callback_data`. NEVER put item names inside `callback_data`; use only short codes, department IDs (<=20 chars), and 6-char item IDs. Truncate button labels to 40 characters.
 User-facing Telegram UI labels below are intentionally in Russian for the family group chat.
 
-### Screen 1: Live Grocery List (`renderList.ts`)
-- **Message Text:**
-  - With items: `🛒 Список покупок — осталось X из Y` (when `X === 0`: `🎉 Всё куплено! (Y из Y)`).
-  - When empty: `🛒 Список покупок пуст — отправь голосовое, текст или фото.`
-  - Second line (when `lastEcho` is present): `💬 <lastEcho>`
-- **Inline Keyboard (1 item per row):**
-  - Unchecked items (sorted by `category` 1..6, then `addedAt`): `⬜ <emoji> <name>` → `t:<id>`
-  - If checked items exist: divider button `─── Куплено (N) ───` → `noop`
-  - Checked items: `✅ <name>` → `t:<id>`
+### Screen 1: Single Auto-Bumped Live List (`renderList.ts`)
+- **No Pinning:** do NOT pin or unpin messages. Maintain ONE active list message ID in `cart:{chatId}:listMsgId`.
+- **Auto-Bump:** on cart-modifying input (voice/text/photo), `/start`, or `/list`, delete the previous `listMsgId` (`try/catch`), send ONE fresh Main Folders view at the bottom of the chat (with `💬 <lastEcho>` in the header), and persist the new `listMsgId`. Do NOT send a separate text reply echo when the list is bumped.
+- **In-Place Navigation & Toggles:** folder navigation and checkbox taps edit the active list message in place. If a user taps a button on a stale message (`clickedMsgId !== activeListMsgId`), replace that stale message with `"⏳ Этот список устарел — актуальный ниже."` and an empty keyboard without mutating state.
+- **View 1 — Main Folders View (`v:home`):**
+  - Header:
+    - With items: `🛒 Список покупок — осталось X из Y` (when `X === 0`: `🎉 Всё куплено! (Y из Y)`).
+    - When empty: `🛒 Список покупок пуст — отправь голосовое, текст или фото.`
+    - Optional second line (when `lastEcho` is present): `💬 <lastEcho>`
+  - Folder buttons (only departments with `uncheckedCount > 0`, sorted by catalog `order`):
+    - `<deptEmoji> <deptName> (<count>)` → `v:d:<deptId>`
+  - If checked items exist (`checkedCount > 0`):
+    - `✅ Куплено (<N>)` → `v:done`
   - Bottom control row:
     - `[📋 Частые]` (`a:freq`) | `[🧹 Убрать ✅]` (`a:clean`) | `[🗑 Новый]` (`a:clear`)
     - When list is empty and `backup` exists in Redis: extra row button `[↩️ Вернуть прошлый]` (`a:undo`)
-- **Updating & Pinning:**
-  - Attempt `editMessageText` on `pinnedMessageId`. Ignore `"message is not modified"` errors.
-  - If `pinnedMessageId` is null or editing fails (e.g., message was deleted), send a new message, store its ID, and call `pinChatMessage(..., { disable_notification: true })` inside `try/catch`.
+- **View 2 — Department View (`v:d:<deptId>`):**
+  - Header: `<deptEmoji> <deptName> — осталось X из Y` (or `✅ <deptEmoji> <deptName> — всё куплено!`)
+  - Unchecked items in this department (sorted by `addedAt` asc): `⬜ <emoji> <name>` → `t:<id>:<deptId>`
+  - If this department has checked items: divider `─── Куплено здесь (<N>) ───` → `noop`, followed by checked items `✅ <emoji> <name>` → `t:<id>:<deptId>`
+  - Bottom button: `[⬅️ Все отделы]` (`v:home`)
+- **View 3 — Global Checked View (`v:done`):**
+  - Header: `✅ Куплено (<N>)`
+  - All checked items (capped at 50 buttons): `✅ <emoji> <name>` → `t:<id>:done`
+  - Bottom row: `[🧹 Убрать ✅]` (`a:clean`) | `[⬅️ Все отделы]` (`v:home`)
 - **Input Feedback (voice / text / photo):**
-  - Immediately set a `👀` reaction via `setMessageReaction` inside `try/catch` (ignore failures).
-  - After processing, send a short reply to the user's message, e.g., `➕ Помидоры, Bananas` or `🗑 Убрано: Bananas`, so transcription is immediately visible in a busy chat without scrolling to the pinned list.
+  - Reject voice messages longer than 60s with a polite short Russian reply.
+  - Immediately set a `👀` reaction (`try/catch`) and send `sendChatAction("typing")` (`try/catch`).
+  - On success: update reaction to `👍` (`try/catch`) and auto-bump the single list at the bottom (or open the recipe picker).
+  - If text input has 0 recognized items (casual chat): set reaction to `🤷` (`try/catch`) without posting a noisy text reply.
 
 ### Screen 2: Shared Picker UI (`renderPicker.ts`)
 Reused by two workflows:
-1. Tapping `[📋 Частые]` — loads up to 15 most frequent items from `cart:{chatId}:freq` (excluding items already unchecked in the active list), all initially `selected: false`.
+1. Tapping `[📋 Частые]` — loads up to 15 most frequent items from `cart:{chatId}:freq` + `meta` (excluding items already unchecked in the active list), all initially `selected: false`.
 2. AI response with `intent === "recipe"` — displays the dish's ingredients, all initially `selected: true` (the user unchecks items already at home).
+- **Message Binding:** store `messageId` in `PickerSession` immediately after sending; ignore clicks where `clickedMsgId !== session.messageId`.
 - **Inline Keyboard:**
   - 1 option per row: `[☑️ <emoji> <name>]` or `[⬜ <emoji> <name>]` → `p:<index>`
   - Bottom row: `[➕ Добавить выбранное]` (`p:apply`) | `[❌ Отмена]` (`p:cancel`)
-- On `p:apply`: add selected options to the active list (with deduplication and `freq`/`meta` updates), refresh the pinned list, and delete the picker message (`deleteMessage` inside `try/catch`). On `p:cancel`: simply delete the picker message.
+- On `p:apply`: atomically add selected options to the active list, delete the picker message (`try/catch`), and auto-bump the single live list to the bottom. On `p:cancel`: delete the picker session and picker message.
 
 ### Commands
-- `/start` — welcome message and render/create the live list.
-- `/list` — resend the live list to the bottom of the chat, attempt to pin it, and delete the previous pinned message (wrap pin/delete in `try/catch`).
+- `/start` — welcome message and send a fresh live list at the bottom (deleting any previous list message).
+- `/list` — delete any previous list message and send a fresh live list at the bottom of the chat.

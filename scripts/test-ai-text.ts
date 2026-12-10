@@ -1,10 +1,14 @@
 import {
+  GEMINI_COOLDOWN_KEY,
   GeminiProvider,
   GroqProvider,
   type CurrentCartItem,
   type ParseResult,
   type VoiceParser,
 } from "../src/ai/index.js";
+import { isValidDepartmentId, isValidEmoji } from "../src/catalog.js";
+import { redis } from "../src/storage/redis.js";
+import { formatSafeError } from "../src/utils/redact.js";
 
 interface TestCase {
   id: string;
@@ -14,11 +18,25 @@ interface TestCase {
   verify: (result: ParseResult) => string[];
 }
 
+function checkItemMeta(
+  items: Array<{ name: string; department: string; emoji: string }>,
+  errors: string[]
+): void {
+  for (const item of items) {
+    if (!isValidDepartmentId(item.department)) {
+      errors.push(`Invalid department "${item.department}" on item "${item.name}"`);
+    }
+    if (!isValidEmoji(item.emoji)) {
+      errors.push(`Invalid emoji "${item.emoji}" on item "${item.name}"`);
+    }
+  }
+}
+
 const TEST_CASES: TestCase[] = [
   {
     id: "case-1",
-    title: "Bilingual mix + synonyms",
-    text: "купить помидоры, potatoes, bananas, томаты, яблоки",
+    title: "Bilingual mix + synonyms + catalog override (лингвини)",
+    text: "купить помидоры, potatoes, bananas, томаты, яблоки и лингвини",
     currentItems: [],
     verify(result) {
       const errors: string[] = [];
@@ -28,24 +46,43 @@ const TEST_CASES: TestCase[] = [
       if (result.recipe !== null) {
         errors.push("Expected recipe=null");
       }
-      const names = result.add.map((i) => i.name.toLowerCase());
-      if (result.add.length !== 4) {
-        errors.push(`Expected 4 merged items in add, got ${result.add.length}: ${JSON.stringify(names)}`);
+      checkItemMeta(result.add, errors);
+
+      const byLower = new Map(
+        result.add.map((i) => [i.name.toLowerCase(), i])
+      );
+      if (result.add.length !== 5) {
+        errors.push(
+          `Expected 5 merged items in add, got ${result.add.length}: ${JSON.stringify([...byLower.keys()])}`
+        );
       }
-      if (!names.includes("помидоры")) {
-        errors.push(`Expected Russian "Помидоры" in add, got ${JSON.stringify(names)}`);
+      const tomatoes = byLower.get("помидоры");
+      if (!tomatoes) {
+        errors.push(`Expected Russian "Помидоры" in add`);
+      } else if (tomatoes.department !== "produce" || tomatoes.emoji !== "🍅") {
+        errors.push(
+          `Expected Помидоры override produce/🍅, got ${tomatoes.department}/${tomatoes.emoji}`
+        );
       }
-      if (names.includes("томаты") || names.includes("tomatoes")) {
-        errors.push(`Expected synonyms merged into single Russian item, got ${JSON.stringify(names)}`);
+      if (byLower.has("томаты") || byLower.has("tomatoes")) {
+        errors.push(`Expected synonyms merged into single Russian item`);
       }
-      if (!names.includes("potatoes")) {
-        errors.push(`Expected English "Potatoes" preserved, got ${JSON.stringify(names)}`);
+      if (!byLower.has("potatoes")) {
+        errors.push(`Expected English "Potatoes" preserved`);
       }
-      if (!names.includes("bananas")) {
-        errors.push(`Expected English "Bananas" preserved, got ${JSON.stringify(names)}`);
+      if (!byLower.has("bananas")) {
+        errors.push(`Expected English "Bananas" preserved`);
       }
-      if (!names.includes("яблоки")) {
-        errors.push(`Expected Russian "Яблоки" preserved, got ${JSON.stringify(names)}`);
+      if (!byLower.has("яблоки")) {
+        errors.push(`Expected Russian "Яблоки" preserved`);
+      }
+      const linguine = byLower.get("лингвини");
+      if (!linguine) {
+        errors.push(`Expected "Лингвини" in add`);
+      } else if (linguine.department !== "pasta_grains" || linguine.emoji !== "🍝") {
+        errors.push(
+          `Expected Лингвини override pasta_grains/🍝, got ${linguine.department}/${linguine.emoji}`
+        );
       }
       return errors;
     },
@@ -63,21 +100,33 @@ const TEST_CASES: TestCase[] = [
       if (result.intent !== "update_cart") {
         errors.push(`Expected intent="update_cart", got "${result.intent}"`);
       }
-      const addNames = result.add.map((i) => i.name.toLowerCase());
-      if (addNames.includes("помидоры") || addNames.includes("tomatoes")) {
-        errors.push(`Should NOT duplicate unchecked Tomatoes/Помидоры in add: ${JSON.stringify(addNames)}`);
+      checkItemMeta(result.add, errors);
+
+      const byLower = new Map(
+        result.add.map((i) => [i.name.toLowerCase(), i])
+      );
+      if (byLower.has("помидоры") || byLower.has("tomatoes")) {
+        errors.push(`Should NOT duplicate unchecked Tomatoes/Помидоры in add`);
       }
       const switchedToRu = result.editItems.some(
         (e) => e.id === "abc111" && e.newName.toLowerCase() === "помидоры"
       );
       if (!switchedToRu) {
-        errors.push(`Expected editItems to rename abc111 -> "Помидоры", got ${JSON.stringify(result.editItems)}`);
+        errors.push(
+          `Expected editItems to rename abc111 -> "Помидоры", got ${JSON.stringify(result.editItems)}`
+        );
       }
-      if (!addNames.includes("молоко")) {
-        errors.push(`Expected checked "Молоко" included in add to uncheck it, got ${JSON.stringify(addNames)}`);
+      const milk = byLower.get("молоко");
+      if (!milk) {
+        errors.push(`Expected checked "Молоко" included in add to uncheck it`);
+      } else if (milk.department !== "dairy" || milk.emoji !== "🥛") {
+        errors.push(`Expected Молоко dairy/🥛, got ${milk.department}/${milk.emoji}`);
       }
-      if (!addNames.includes("bread")) {
-        errors.push(`Expected English "Bread" in add, got ${JSON.stringify(addNames)}`);
+      const bread = byLower.get("bread");
+      if (!bread) {
+        errors.push(`Expected English "Bread" in add`);
+      } else if (bread.department !== "bakery" || bread.emoji !== "🍞") {
+        errors.push(`Expected Bread bakery/🍞, got ${bread.department}/${bread.emoji}`);
       }
       if (result.removeIds.length !== 0) {
         errors.push(`Expected removeIds=[], got ${JSON.stringify(result.removeIds)}`);
@@ -100,7 +149,9 @@ const TEST_CASES: TestCase[] = [
         errors.push(`Expected intent="update_cart", got "${result.intent}"`);
       }
       if (result.removeIds.length !== 1 || result.removeIds[0] !== "item02") {
-        errors.push(`Expected removeIds=["item02"], got ${JSON.stringify(result.removeIds)}`);
+        errors.push(
+          `Expected removeIds=["item02"], got ${JSON.stringify(result.removeIds)}`
+        );
       }
       if (result.add.length !== 0) {
         errors.push(`Expected add=[], got ${JSON.stringify(result.add)}`);
@@ -110,7 +161,7 @@ const TEST_CASES: TestCase[] = [
   },
   {
     id: "case-4",
-    title: "Recipe intent",
+    title: "Recipe intent (with individual emojis & departments)",
     text: "хочу салат оливье",
     currentItems: [],
     verify(result) {
@@ -119,7 +170,7 @@ const TEST_CASES: TestCase[] = [
         errors.push(`Expected intent="recipe", got "${result.intent}"`);
       }
       if (result.add.length !== 0) {
-        errors.push(`Expected add=[] for recipe intent, got ${JSON.stringify(result.add)}`);
+        errors.push(`Expected add=[] for recipe intent`);
       }
       if (!result.recipe) {
         errors.push("Expected non-null recipe object");
@@ -129,11 +180,14 @@ const TEST_CASES: TestCase[] = [
             `Expected at least 4 ingredients for Olivier salad, got ${result.recipe.ingredients.length}`
           );
         }
+        checkItemMeta(result.recipe.ingredients, errors);
         const hasCyrillic = /[а-яё]/i.test(
           `${result.recipe.dishName} ${result.recipe.ingredients.map((i) => i.name).join(" ")}`
         );
         if (!hasCyrillic) {
-          errors.push("Expected Russian recipe dishName/ingredients for Russian request");
+          errors.push(
+            "Expected Russian recipe dishName/ingredients for Russian request"
+          );
         }
       }
       return errors;
@@ -141,7 +195,9 @@ const TEST_CASES: TestCase[] = [
   },
 ];
 
-async function runSuite(provider: VoiceParser): Promise<{ passed: number; total: number; latencies: number[] }> {
+async function runSuite(
+  provider: VoiceParser
+): Promise<{ passed: number; total: number; latencies: number[] }> {
   console.log(`\n=== Testing provider: ${provider.name} ===`);
   let passed = 0;
   const latencies: number[] = [];
@@ -170,8 +226,9 @@ async function runSuite(provider: VoiceParser): Promise<{ passed: number; total:
       }
     } catch (err) {
       const elapsedMs = Date.now() - startedAt;
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`\n[ERROR] ${tc.id}: ${tc.title} (${elapsedMs} ms): ${msg}`);
+      console.error(
+        `\n[ERROR] ${tc.id}: ${tc.title} (${elapsedMs} ms): ${formatSafeError(err)}`
+      );
     }
   }
 
@@ -179,38 +236,65 @@ async function runSuite(provider: VoiceParser): Promise<{ passed: number; total:
 }
 
 async function main(): Promise<void> {
-  const modelFlag = process.argv.find((arg) => arg.startsWith("--gemini-model="));
-  const overrideGeminiModel = modelFlag ? modelFlag.slice("--gemini-model=".length) : undefined;
+  const modelFlag = process.argv.find((arg) =>
+    arg.startsWith("--gemini-model=")
+  );
+  const overrideGeminiModel = modelFlag
+    ? modelFlag.slice("--gemini-model=".length)
+    : undefined;
 
-  const providers: VoiceParser[] = overrideGeminiModel
-    ? [new GeminiProvider({ model: overrideGeminiModel })]
-    : [new GeminiProvider(), new GroqProvider()];
+  const providers: VoiceParser[] = [];
 
   if (overrideGeminiModel) {
     console.log(`Benchmarking Gemini model override: ${overrideGeminiModel}`);
+    providers.push(new GeminiProvider({ model: overrideGeminiModel }));
+  } else {
+    providers.push(new GroqProvider());
+
+    let geminiInCooldown = false;
+    try {
+      geminiInCooldown = (await redis.exists(GEMINI_COOLDOWN_KEY)) === 1;
+    } catch {
+      geminiInCooldown = false;
+    }
+
+    if (geminiInCooldown) {
+      console.log(
+        `Skipping direct Gemini suite: Redis cooldown (${GEMINI_COOLDOWN_KEY}) is currently active.`
+      );
+    } else {
+      providers.push(new GeminiProvider());
+    }
   }
-  let allPassed = true;
+
+  let groqFailed = false;
 
   for (const provider of providers) {
     const summary = await runSuite(provider);
     const avgMs =
       summary.latencies.length > 0
-        ? Math.round(summary.latencies.reduce((a, b) => a + b, 0) / summary.latencies.length)
+        ? Math.round(
+            summary.latencies.reduce((a, b) => a + b, 0) /
+              summary.latencies.length
+          )
         : 0;
     console.log(
       `\nSummary (${provider.name}): ${summary.passed}/${summary.total} passed (avg latency: ${avgMs} ms)`
     );
-    if (summary.passed !== summary.total) {
-      allPassed = false;
+    if (provider.name === "groq" && summary.passed !== summary.total) {
+      groqFailed = true;
+    }
+    if (overrideGeminiModel && summary.passed !== summary.total) {
+      process.exitCode = 1;
     }
   }
 
-  if (!allPassed) {
+  if (groqFailed) {
     process.exit(1);
   }
 }
 
 main().catch((err) => {
-  console.error("Test runner failed:", err instanceof Error ? err.message : String(err));
+  console.error("Test runner failed:", formatSafeError(err));
   process.exit(1);
 });

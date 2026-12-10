@@ -1,6 +1,7 @@
 import { voiceParser } from "./ai/index.js";
 import { createBot } from "./bot/createBot.js";
 import { config } from "./config.js";
+import { formatSafeError } from "./utils/redact.js";
 
 async function main(): Promise<void> {
   const bot = createBot();
@@ -40,7 +41,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  const msg = err instanceof Error ? err.message : String(err);
-  console.error(`[dev] Fatal startup error: ${msg}`);
+  console.error(`[dev] Fatal startup error: ${formatSafeError(err)}`);
   process.exit(1);
 });

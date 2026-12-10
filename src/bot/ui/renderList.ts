@@ -1,42 +1,46 @@
 import { type Api, InlineKeyboard } from "grammy";
-import { hasBackup, saveState } from "../../storage/cartRepo.js";
-import type { CartItem, CartState, Category } from "../../storage/types.js";
+import { DEPARTMENTS, getDepartment } from "../../catalog.js";
+import {
+  getActiveListMessageId,
+  hasBackup,
+  setActiveListMessageId,
+} from "../../storage/cartRepo.js";
+import type { CartItem, CartState } from "../../storage/types.js";
+import { isMessageNotModifiedError } from "../../utils/redact.js";
 
-export const CATEGORY_EMOJI: Record<Category, string> = {
-  1: "🥬",
-  2: "🍞",
-  3: "🥛",
-  4: "🥫",
-  5: "❄️",
-  6: "🧴",
-};
+export const MAX_BUTTON_LABEL_LENGTH = 40;
+const MAX_DONE_BUTTONS = 50;
+
+export type ListView =
+  | { kind: "home" }
+  | { kind: "department"; departmentId: string }
+  | { kind: "done" };
 
 export interface RenderedMessage {
   text: string;
   reply_markup: InlineKeyboard;
 }
 
-function sortUncheckedItems(items: CartItem[]): CartItem[] {
-  return [...items].sort((a, b) => {
-    if (a.category !== b.category) {
-      return a.category - b.category;
-    }
-    return a.addedAt - b.addedAt;
-  });
+export function truncateButtonLabel(
+  label: string,
+  maxLength = MAX_BUTTON_LABEL_LENGTH
+): string {
+  const chars = Array.from(label);
+  if (chars.length <= maxLength) {
+    return label;
+  }
+  return `${chars.slice(0, maxLength - 1).join("")}…`;
 }
 
-function isMessageNotModifiedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg.toLowerCase().includes("message is not modified");
+function sortByAddedAt(items: CartItem[]): CartItem[] {
+  return [...items].sort((a, b) => a.addedAt - b.addedAt);
 }
 
-export function renderList(
+function renderHomeView(
   state: CartState,
   backupExists: boolean
 ): RenderedMessage {
-  const unchecked = sortUncheckedItems(
-    state.items.filter((item) => !item.checked)
-  );
+  const unchecked = state.items.filter((item) => !item.checked);
   const checked = state.items.filter((item) => item.checked);
   const total = state.items.length;
   const remaining = unchecked.length;
@@ -51,19 +55,25 @@ export function renderList(
   }
 
   const text = state.lastEcho ? `${header}\n💬 ${state.lastEcho}` : header;
-
   const kb = new InlineKeyboard();
 
+  const countsByDept = new Map<string, number>();
   for (const item of unchecked) {
-    const emoji = CATEGORY_EMOJI[item.category] ?? "❄️";
-    kb.text(`⬜ ${emoji} ${item.name}`, `t:${item.id}`).row();
+    countsByDept.set(item.department, (countsByDept.get(item.department) ?? 0) + 1);
+  }
+
+  for (const dept of DEPARTMENTS) {
+    const count = countsByDept.get(dept.id) ?? 0;
+    if (count > 0) {
+      kb.text(
+        truncateButtonLabel(`${dept.emoji} ${dept.name} (${count})`),
+        `v:d:${dept.id}`
+      ).row();
+    }
   }
 
   if (checked.length > 0) {
-    kb.text(`─── Куплено (${checked.length}) ───`, "noop").row();
-    for (const item of checked) {
-      kb.text(`✅ ${item.name}`, `t:${item.id}`).row();
-    }
+    kb.text(`✅ Куплено (${checked.length})`, "v:done").row();
   }
 
   kb.text("📋 Частые", "a:freq")
@@ -77,75 +87,130 @@ export function renderList(
   return { text, reply_markup: kb };
 }
 
-export async function syncPinnedList(
-  api: Api,
-  chatId: number,
-  state: CartState
-): Promise<CartState> {
-  const backupExists = state.items.length === 0 ? await hasBackup(chatId) : false;
-  const { text, reply_markup } = renderList(state, backupExists);
+function renderDepartmentView(
+  state: CartState,
+  departmentId: string
+): RenderedMessage {
+  const dept = getDepartment(departmentId);
+  const deptItems = state.items.filter((item) => item.department === dept.id);
+  const unchecked = sortByAddedAt(deptItems.filter((item) => !item.checked));
+  const checked = sortByAddedAt(deptItems.filter((item) => item.checked));
+  const total = deptItems.length;
 
-  if (state.pinnedMessageId !== null) {
-    try {
-      await api.editMessageText(chatId, state.pinnedMessageId, text, {
-        reply_markup,
-      });
-      return state;
-    } catch (err) {
-      if (isMessageNotModifiedError(err)) {
-        return state;
-      }
-      // Fall through to send a fresh pinned list message if edit failed (e.g. deleted).
+  let text: string;
+  if (total === 0) {
+    text = `${dept.emoji} ${dept.name} — пусто`;
+  } else if (unchecked.length === 0) {
+    text = `✅ ${dept.emoji} ${dept.name} — всё куплено! (${total} из ${total})`;
+  } else {
+    text = `${dept.emoji} ${dept.name} — осталось ${unchecked.length} из ${total}`;
+  }
+
+  const kb = new InlineKeyboard();
+
+  for (const item of unchecked) {
+    kb.text(
+      truncateButtonLabel(`⬜ ${item.emoji} ${item.name}`),
+      `t:${item.id}:${dept.id}`
+    ).row();
+  }
+
+  if (checked.length > 0) {
+    kb.text(`─── Куплено здесь (${checked.length}) ───`, "noop").row();
+    for (const item of checked) {
+      kb.text(
+        truncateButtonLabel(`✅ ${item.emoji} ${item.name}`),
+        `t:${item.id}:${dept.id}`
+      ).row();
     }
   }
 
-  const sent = await api.sendMessage(chatId, text, { reply_markup });
-  const updatedState = await saveState(chatId, {
-    ...state,
-    pinnedMessageId: sent.message_id,
-  });
+  kb.text("⬅️ Все отделы", "v:home");
 
-  try {
-    await api.pinChatMessage(chatId, sent.message_id, {
-      disable_notification: true,
-    });
-  } catch {
-    // Ignore pin failures (e.g. bot lacks pin permission in the group).
-  }
-
-  return updatedState;
+  return { text, reply_markup: kb };
 }
 
-export async function resendPinnedList(
+function renderDoneView(state: CartState): RenderedMessage {
+  const checked = sortByAddedAt(state.items.filter((item) => item.checked));
+  const shown = checked.slice(0, MAX_DONE_BUTTONS);
+
+  let text: string;
+  if (checked.length === 0) {
+    text = "✅ Купленных товаров пока нет.";
+  } else if (checked.length > MAX_DONE_BUTTONS) {
+    text = `✅ Куплено (${checked.length}, показаны первые ${MAX_DONE_BUTTONS})`;
+  } else {
+    text = `✅ Куплено (${checked.length})`;
+  }
+
+  const kb = new InlineKeyboard();
+
+  for (const item of shown) {
+    kb.text(
+      truncateButtonLabel(`✅ ${item.emoji} ${item.name}`),
+      `t:${item.id}:done`
+    ).row();
+  }
+
+  kb.text("🧹 Убрать ✅", "a:clean").text("⬅️ Все отделы", "v:home");
+
+  return { text, reply_markup: kb };
+}
+
+export function renderList(
+  state: CartState,
+  view: ListView,
+  backupExists: boolean
+): RenderedMessage {
+  if (view.kind === "department") {
+    return renderDepartmentView(state, view.departmentId);
+  }
+  if (view.kind === "done") {
+    return renderDoneView(state);
+  }
+  return renderHomeView(state, backupExists);
+}
+
+export async function bumpListMessage(
   api: Api,
   chatId: number,
   state: CartState
-): Promise<CartState> {
-  const previousPinnedId = state.pinnedMessageId;
+): Promise<number> {
+  const previousMsgId = await getActiveListMessageId(chatId);
   const backupExists = state.items.length === 0 ? await hasBackup(chatId) : false;
-  const { text, reply_markup } = renderList(state, backupExists);
+  const { text, reply_markup } = renderList(state, { kind: "home" }, backupExists);
 
-  const sent = await api.sendMessage(chatId, text, { reply_markup });
-  const updatedState = await saveState(chatId, {
-    ...state,
-    pinnedMessageId: sent.message_id,
-  });
-
-  try {
-    await api.pinChatMessage(chatId, sent.message_id, {
-      disable_notification: true,
-    });
-  } catch {
-    // Ignore pin failures.
-  }
-
-  if (previousPinnedId !== null && previousPinnedId !== sent.message_id) {
+  if (previousMsgId !== null) {
     try {
-      await api.deleteMessage(chatId, previousPinnedId);
+      await api.deleteMessage(chatId, previousMsgId);
     } catch {
-      // Ignore delete failures (e.g. already deleted or too old).
+      // Ignore if previous list message was already deleted or is too old.
     }
   }
 
-  return updatedState;
+  const sent = await api.sendMessage(chatId, text, { reply_markup });
+  await setActiveListMessageId(chatId, sent.message_id);
+  return sent.message_id;
+}
+
+export async function editActiveListMessage(
+  api: Api,
+  chatId: number,
+  messageId: number,
+  state: CartState,
+  view: ListView
+): Promise<void> {
+  const backupExists =
+    view.kind === "home" && state.items.length === 0
+      ? await hasBackup(chatId)
+      : false;
+  const { text, reply_markup } = renderList(state, view, backupExists);
+
+  try {
+    await api.editMessageText(chatId, messageId, text, { reply_markup });
+  } catch (err) {
+    if (!isMessageNotModifiedError(err)) {
+      throw err;
+    }
+  }
 }

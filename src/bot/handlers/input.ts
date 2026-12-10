@@ -6,35 +6,47 @@ import {
 } from "../../ai/index.js";
 import { config } from "../../config.js";
 import {
-  addItems,
-  editItems,
+  applyCartMutations,
   getState,
-  removeItems,
+  MAX_CART_ITEMS,
   savePicker,
-  saveState,
 } from "../../storage/cartRepo.js";
 import type { PickerSession } from "../../storage/types.js";
-import { syncPinnedList } from "../ui/renderList.js";
+import { formatSafeError } from "../../utils/redact.js";
+import { bumpListMessage } from "../ui/renderList.js";
 import { renderPicker } from "../ui/renderPicker.js";
 
 const FILE_DOWNLOAD_TIMEOUT_MS = 10_000;
+const MAX_VOICE_DURATION_SECONDS = 60;
+const MAX_PHOTO_DIMENSION_PX = 1280;
 
-async function setEyesReaction(
+type ReactionEmoji = "👀" | "👍" | "🤷";
+
+async function setReaction(
   ctx: Context,
   chatId: number,
-  messageId: number
+  messageId: number,
+  emoji: ReactionEmoji
 ): Promise<void> {
   try {
     await ctx.api.setMessageReaction(chatId, messageId, [
-      { type: "emoji", emoji: "👀" },
+      { type: "emoji", emoji },
     ]);
   } catch {
     // Ignore reaction errors (unsupported chat or missing permissions).
   }
 }
 
-async function downloadTelegramFile(ctx: Context): Promise<Buffer> {
-  const file = await ctx.getFile();
+async function sendTyping(ctx: Context, chatId: number): Promise<void> {
+  try {
+    await ctx.api.sendChatAction(chatId, "typing");
+  } catch {
+    // Ignore chat action errors.
+  }
+}
+
+async function downloadFileById(ctx: Context, fileId: string): Promise<Buffer> {
+  const file = await ctx.api.getFile(fileId);
   if (!file.file_path) {
     throw new Error("Telegram getFile() returned no file_path");
   }
@@ -53,24 +65,33 @@ function truncateEcho(text: string): string {
   return text.length > 120 ? `${text.slice(0, 117)}...` : text;
 }
 
-function sanitizeErrorMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const secrets = [
-    config.TELEGRAM_BOT_TOKEN,
-    config.GEMINI_API_KEY,
-    config.GROQ_API_KEY,
-    config.UPSTASH_REDIS_REST_TOKEN,
-    config.WEBHOOK_SECRET_TOKEN,
-  ].filter(Boolean);
+function selectPhotoFileId(
+  photos: Array<{ file_id: string; width: number; height: number }>
+): string {
+  // Telegram sorts PhotoSize smallest -> largest. Prefer the largest photo <= 1280px.
+  const withinCap = photos.filter(
+    (p) => Math.max(p.width, p.height) <= MAX_PHOTO_DIMENSION_PX
+  );
+  if (withinCap.length > 0) {
+    return withinCap[withinCap.length - 1].file_id;
+  }
+  if (photos.length >= 2) {
+    return photos[photos.length - 2].file_id;
+  }
+  return photos[photos.length - 1].file_id;
+}
 
-  let cleaned = raw;
-  for (const secret of secrets) {
-    cleaned = cleaned.split(secret).join("[REDACTED]");
-  }
-  for (const id of config.ALLOWED_CHAT_IDS) {
-    cleaned = cleaned.split(String(id)).join("[REDACTED_CHAT_ID]");
-  }
-  return cleaned;
+async function replySafe(
+  ctx: Context,
+  messageId: number,
+  text: string
+): Promise<void> {
+  await ctx.reply(text, {
+    reply_parameters: {
+      message_id: messageId,
+      allow_sending_without_reply: true,
+    },
+  });
 }
 
 async function processMediaInput(
@@ -97,99 +118,100 @@ async function processMediaInput(
         title: `🍳 ${result.recipe.dishName}`,
         options: result.recipe.ingredients.map((ing) => ({
           name: ing.name,
-          category: ing.category,
+          department: ing.department,
+          emoji: ing.emoji,
           selected: true,
         })),
       };
 
-      await savePicker(chatId, userId, session);
       const { text, reply_markup } = renderPicker(session);
-      await ctx.reply(text, {
+      const sent = await ctx.reply(text, {
         reply_markup,
-        reply_parameters: { message_id: messageId },
+        reply_parameters: {
+          message_id: messageId,
+          allow_sending_without_reply: true,
+        },
       });
+      await savePicker(chatId, userId, {
+        ...session,
+        messageId: sent.message_id,
+      });
+      await setReaction(ctx, chatId, messageId, "👍");
       return;
     }
 
-    let latestState = initialState;
-    const removedNames: string[] = [];
-    const editedDescriptions: string[] = [];
-    const addedNames: string[] = [];
-    const skippedDuplicates: string[] = [];
+    const mutation = await applyCartMutations(chatId, {
+      add: result.add,
+      removeIds: result.removeIds,
+      editItems: result.editItems,
+      lastEcho: ({ added, unchecked, removed, edited, skippedCap }) => {
+        const parts: string[] = [];
+        const addedNames = [
+          ...added.map((i) => i.name),
+          ...unchecked.map((i) => i.name),
+        ];
+        if (addedNames.length > 0) {
+          parts.push(`➕ ${addedNames.join(", ")}`);
+        }
+        if (removed.length > 0) {
+          parts.push(`🗑 Убрано: ${removed.map((i) => i.name).join(", ")}`);
+        }
+        if (edited.length > 0) {
+          parts.push(
+            `✏️ ${edited.map((e) => `${e.oldName} → ${e.newName}`).join(", ")}`
+          );
+        }
+        if (parts.length === 0) return undefined;
+        const suffix =
+          skippedCap.length > 0 ? ` (лимит ${MAX_CART_ITEMS})` : "";
+        return truncateEcho(`${parts.join(" • ")}${suffix}`);
+      },
+    });
 
-    if (result.removeIds.length > 0) {
-      const removedRes = await removeItems(chatId, result.removeIds);
-      latestState = removedRes.state;
-      for (const item of removedRes.removed) {
-        removedNames.push(item.name);
-      }
-    }
+    const totalChanged =
+      mutation.added.length +
+      mutation.unchecked.length +
+      mutation.removed.length +
+      mutation.edited.length;
 
-    if (result.editItems.length > 0) {
-      const editRes = await editItems(chatId, result.editItems);
-      latestState = editRes.state;
-      for (const edit of editRes.edited) {
-        editedDescriptions.push(`${edit.oldName} → ${edit.newName}`);
-      }
-    }
-
-    if (result.add.length > 0) {
-      const addRes = await addItems(chatId, result.add);
-      latestState = addRes.state;
-      for (const item of [...addRes.added, ...addRes.unchecked]) {
-        addedNames.push(item.name);
-      }
-      skippedDuplicates.push(...addRes.skippedDuplicates);
-    }
-
-    const echoParts: string[] = [];
-    if (addedNames.length > 0) {
-      echoParts.push(`➕ ${addedNames.join(", ")}`);
-    }
-    if (removedNames.length > 0) {
-      echoParts.push(`🗑 Убрано: ${removedNames.join(", ")}`);
-    }
-    if (editedDescriptions.length > 0) {
-      echoParts.push(`✏️ ${editedDescriptions.join(", ")}`);
-    }
-
-    if (echoParts.length === 0) {
-      if (skippedDuplicates.length > 0) {
-        await ctx.reply(`👍 Уже в списке: ${skippedDuplicates.join(", ")}`, {
-          reply_parameters: { message_id: messageId },
-        });
+    if (totalChanged === 0) {
+      if (mutation.skippedCap.length > 0) {
+        await setReaction(ctx, chatId, messageId, "🤷");
+        await replySafe(
+          ctx,
+          messageId,
+          `⚠️ В списке максимум ${MAX_CART_ITEMS} товаров. Сначала убери купленные или очисти список.`
+        );
+      } else if (mutation.skippedDuplicates.length > 0) {
+        await setReaction(ctx, chatId, messageId, "👍");
+      } else if (media.kind === "text") {
+        // Casual chat text with no grocery items: quiet shrug reaction, no noisy reply.
+        await setReaction(ctx, chatId, messageId, "🤷");
       } else {
-        await ctx.reply("🤷 Не удалось распознать товары.", {
-          reply_parameters: { message_id: messageId },
-        });
+        await setReaction(ctx, chatId, messageId, "🤷");
+        await replySafe(ctx, messageId, "🤷 Не удалось распознать товары.");
       }
       return;
     }
 
-    const replyEcho = echoParts.join("\n");
-    const listEcho = truncateEcho(echoParts.join(" • "));
-
-    latestState = await saveState(chatId, {
-      ...latestState,
-      lastEcho: listEcho,
-    });
-
-    await syncPinnedList(ctx.api, chatId, latestState);
-    await ctx.reply(replyEcho, {
-      reply_parameters: { message_id: messageId },
-    });
+    await setReaction(ctx, chatId, messageId, "👍");
+    await bumpListMessage(ctx.api, chatId, mutation.state);
   } catch (err) {
     if (err instanceof UnsupportedMediaError) {
-      await ctx.reply(err.userMessage, {
-        reply_parameters: { message_id: messageId },
-      });
+      await setReaction(ctx, chatId, messageId, "🤷");
+      await replySafe(ctx, messageId, err.userMessage);
       return;
     }
 
-    console.error(`[input] Failed to process ${media.kind}: ${sanitizeErrorMessage(err)}`);
-    await ctx.reply("⚠️ Не удалось обработать сообщение, попробуй ещё раз.", {
-      reply_parameters: { message_id: messageId },
-    });
+    console.error(
+      `[input] Failed to process ${media.kind}: ${formatSafeError(err)}`
+    );
+    await setReaction(ctx, chatId, messageId, "🤷");
+    await replySafe(
+      ctx,
+      messageId,
+      "⚠️ Не удалось обработать сообщение, попробуй ещё раз."
+    );
   }
 }
 
@@ -201,16 +223,33 @@ export function registerInputHandlers(bot: Bot): void {
     const messageId = ctx.message.message_id;
     const userId = ctx.from?.id ?? 0;
 
-    await setEyesReaction(ctx, chatId, messageId);
+    if (ctx.message.voice.duration > MAX_VOICE_DURATION_SECONDS) {
+      await replySafe(
+        ctx,
+        messageId,
+        `⏱ Голосовое слишком длинное (максимум ${MAX_VOICE_DURATION_SECONDS} сек). Пожалуйста, запиши покороче.`
+      );
+      return;
+    }
+
+    await Promise.all([
+      setReaction(ctx, chatId, messageId, "👀"),
+      sendTyping(ctx, chatId),
+    ]);
 
     let audioBuffer: Buffer;
     try {
-      audioBuffer = await downloadTelegramFile(ctx);
+      audioBuffer = await downloadFileById(ctx, ctx.message.voice.file_id);
     } catch (err) {
-      console.error(`[input] Failed to download voice message: ${sanitizeErrorMessage(err)}`);
-      await ctx.reply("⚠️ Не удалось скачать голосовое сообщение, попробуй ещё раз.", {
-        reply_parameters: { message_id: messageId },
-      });
+      console.error(
+        `[input] Failed to download voice message: ${formatSafeError(err)}`
+      );
+      await setReaction(ctx, chatId, messageId, "🤷");
+      await replySafe(
+        ctx,
+        messageId,
+        "⚠️ Не удалось скачать голосовое сообщение, попробуй ещё раз."
+      );
       return;
     }
 
@@ -219,6 +258,46 @@ export function registerInputHandlers(bot: Bot): void {
       kind: "audio",
       buffer: audioBuffer,
       mimeType,
+    });
+  });
+
+  bot.on("message:photo", async (ctx) => {
+    if (ctx.from?.is_bot) return;
+
+    const photos = ctx.message.photo;
+    if (photos.length === 0) return;
+
+    const chatId = ctx.chat.id;
+    const messageId = ctx.message.message_id;
+    const userId = ctx.from?.id ?? 0;
+
+    await Promise.all([
+      setReaction(ctx, chatId, messageId, "👀"),
+      sendTyping(ctx, chatId),
+    ]);
+
+    let imageBuffer: Buffer;
+    try {
+      const fileId = selectPhotoFileId(photos);
+      imageBuffer = await downloadFileById(ctx, fileId);
+    } catch (err) {
+      console.error(
+        `[input] Failed to download photo: ${formatSafeError(err)}`
+      );
+      await setReaction(ctx, chatId, messageId, "🤷");
+      await replySafe(
+        ctx,
+        messageId,
+        "⚠️ Не удалось скачать фото, попробуй ещё раз."
+      );
+      return;
+    }
+
+    await processMediaInput(ctx, chatId, messageId, userId, {
+      kind: "image",
+      buffer: imageBuffer,
+      mimeType: "image/jpeg",
+      caption: ctx.message.caption,
     });
   });
 
@@ -234,7 +313,10 @@ export function registerInputHandlers(bot: Bot): void {
     const messageId = ctx.message.message_id;
     const userId = ctx.from?.id ?? 0;
 
-    await setEyesReaction(ctx, chatId, messageId);
+    await Promise.all([
+      setReaction(ctx, chatId, messageId, "👀"),
+      sendTyping(ctx, chatId),
+    ]);
 
     await processMediaInput(ctx, chatId, messageId, userId, {
       kind: "text",

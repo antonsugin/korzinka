@@ -1,15 +1,14 @@
-export type Category = 1 | 2 | 3 | 4 | 5 | 6;
-
 export interface CartItem {
   id: string;
   name: string;
-  category: Category;
+  department: string;
+  emoji: string;
   checked: boolean;
   addedAt: number;
 }
 
 export interface CartState {
-  pinnedMessageId: number | null;
+  version: number;
   items: CartItem[];
   lastEcho: string | null;
   updatedAt: number;
@@ -17,19 +16,22 @@ export interface CartState {
 
 export interface PickerOption {
   name: string;
-  category: Category;
+  department: string;
+  emoji: string;
   selected: boolean;
 }
 
 export interface PickerSession {
   mode: "frequent" | "recipe";
   title: string;
+  messageId?: number;
   options: PickerOption[];
 }
 
 export interface AddItemInput {
   name: string;
-  category: Category;
+  department?: string;
+  emoji?: string;
 }
 
 export interface EditItemInput {
@@ -39,29 +41,47 @@ export interface EditItemInput {
 
 export interface FrequentItem {
   name: string;
-  category: Category;
+  department: string;
+  emoji: string;
 }
 
-export interface AddItemsResult {
+export interface MutationEchoContext {
+  added: CartItem[];
+  unchecked: CartItem[];
+  removed: CartItem[];
+  edited: EditedItemSummary[];
+  skippedDuplicates: string[];
+  skippedCap: string[];
+}
+
+export interface ApplyCartMutationsInput {
+  add?: AddItemInput[];
+  removeIds?: string[];
+  editItems?: EditItemInput[];
+  lastEcho?: string | null | ((ctx: MutationEchoContext) => string | null | undefined);
+}
+
+export interface EditedItemSummary {
+  id: string;
+  oldName: string;
+  newName: string;
+  department: string;
+  emoji: string;
+}
+
+export interface ApplyCartMutationsResult {
   state: CartState;
   added: CartItem[];
   unchecked: CartItem[];
+  removed: CartItem[];
+  edited: EditedItemSummary[];
   skippedDuplicates: string[];
+  skippedCap: string[];
 }
 
 export interface ToggleItemResult {
   state: CartState;
   item: CartItem | null;
-}
-
-export interface RemoveItemsResult {
-  state: CartState;
-  removed: CartItem[];
-}
-
-export interface EditItemsResult {
-  state: CartState;
-  edited: Array<{ id: string; oldName: string; newName: string }>;
 }
 
 export interface CleanCheckedResult {
@@ -77,4 +97,5 @@ export interface ClearWithBackupResult {
 export interface RestoreBackupResult {
   state: CartState;
   restored: boolean;
+  reason?: "empty_backup" | "not_empty";
 }

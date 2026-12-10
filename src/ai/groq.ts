@@ -1,6 +1,8 @@
 import { config } from "../config.js";
+import { formatSafeError, redactSecrets } from "../utils/redact.js";
 import { buildTextUserPrompt, SYSTEM_PROMPT } from "./prompt.js";
 import {
+  isTimeoutError,
   parseAndValidateResult,
   TransientAiError,
   UnsupportedMediaError,
@@ -12,7 +14,7 @@ import {
 const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 const REQUEST_TIMEOUT_MS = 15_000;
 const WHISPER_BILINGUAL_HINT =
-  "Помидоры, potatoes, молоко, bananas, хлеб, сыр, оливье, убери.";
+  "Помидоры, potatoes, молоко, bananas, лингвини, моцарелла, хлеб, оливье, убери.";
 
 interface GroqTranscriptionResponse {
   text?: string;
@@ -26,16 +28,17 @@ interface GroqChatCompletionResponse {
   }>;
 }
 
-function sanitizeGroqError(raw: string, apiKey: string): string {
-  return apiKey ? raw.split(apiKey).join("[REDACTED]") : raw;
-}
-
 function extensionForMime(mimeType: string): string {
   if (mimeType.includes("ogg")) return "ogg";
   if (mimeType.includes("mpeg") || mimeType.includes("mp3")) return "mp3";
   if (mimeType.includes("wav")) return "wav";
   if (mimeType.includes("mp4") || mimeType.includes("m4a")) return "m4a";
   return "ogg";
+}
+
+function computeTimeout(deadlineAt?: number): number {
+  if (deadlineAt === undefined) return REQUEST_TIMEOUT_MS;
+  return Math.min(REQUEST_TIMEOUT_MS, deadlineAt - Date.now());
 }
 
 export class GroqProvider implements VoiceParser {
@@ -63,16 +66,28 @@ export class GroqProvider implements VoiceParser {
 
     const text =
       input.media.kind === "audio"
-        ? await this.transcribeAudio(input.media.buffer, input.media.mimeType)
+        ? await this.transcribeAudio(
+            input.media.buffer,
+            input.media.mimeType,
+            input.deadlineAt
+          )
         : input.media.text;
 
-    return this.parseTextToJson(text, input.currentItems);
+    return this.parseTextToJson(text, input.currentItems, input.deadlineAt);
   }
 
   private async transcribeAudio(
     buffer: Buffer,
-    mimeType: string
+    mimeType: string,
+    deadlineAt?: number
   ): Promise<string> {
+    const timeoutMs = computeTimeout(deadlineAt);
+    if (timeoutMs <= 0) {
+      throw new TransientAiError("Groq Whisper skipped: shared AI deadline exceeded", {
+        isTimeout: true,
+      });
+    }
+
     const form = new FormData();
     const ext = extensionForMime(mimeType);
     const blob = new Blob([new Uint8Array(buffer)], { type: mimeType });
@@ -89,22 +104,21 @@ export class GroqProvider implements VoiceParser {
           Authorization: `Bearer ${this.apiKey}`,
         },
         body: form,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
-      const msg = sanitizeGroqError(
-        err instanceof Error ? err.message : String(err),
-        this.apiKey
+      throw new TransientAiError(
+        `Groq Whisper network/timeout error: ${formatSafeError(err)}`,
+        { isTimeout: isTimeoutError(err) }
       );
-      throw new TransientAiError(`Groq Whisper network/timeout error: ${msg}`);
     }
 
     if (!response.ok) {
-      const body = sanitizeGroqError(await response.text(), this.apiKey);
+      const body = redactSecrets(await response.text());
       if (response.status === 503 || response.status === 429 || response.status === 504) {
         throw new TransientAiError(
           `Groq Whisper HTTP ${response.status}: ${body}`,
-          response.status
+          { statusCode: response.status }
         );
       }
       throw new Error(`Groq Whisper HTTP ${response.status}: ${body}`);
@@ -120,8 +134,16 @@ export class GroqProvider implements VoiceParser {
 
   private async parseTextToJson(
     text: string,
-    currentItems: ParseInput["currentItems"]
+    currentItems: ParseInput["currentItems"],
+    deadlineAt?: number
   ): Promise<ParseResult> {
+    const timeoutMs = computeTimeout(deadlineAt);
+    if (timeoutMs <= 0) {
+      throw new TransientAiError("Groq LLM skipped: shared AI deadline exceeded", {
+        isTimeout: true,
+      });
+    }
+
     let response: Response;
     try {
       response = await fetch(`${GROQ_BASE_URL}/chat/completions`, {
@@ -139,22 +161,21 @@ export class GroqProvider implements VoiceParser {
             { role: "user", content: buildTextUserPrompt(text, currentItems) },
           ],
         }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
-      const msg = sanitizeGroqError(
-        err instanceof Error ? err.message : String(err),
-        this.apiKey
+      throw new TransientAiError(
+        `Groq LLM network/timeout error: ${formatSafeError(err)}`,
+        { isTimeout: isTimeoutError(err) }
       );
-      throw new TransientAiError(`Groq LLM network/timeout error: ${msg}`);
     }
 
     if (!response.ok) {
-      const body = sanitizeGroqError(await response.text(), this.apiKey);
+      const body = redactSecrets(await response.text());
       if (response.status === 503 || response.status === 429 || response.status === 504) {
         throw new TransientAiError(
           `Groq LLM HTTP ${response.status}: ${body}`,
-          response.status
+          { statusCode: response.status }
         );
       }
       throw new Error(`Groq LLM HTTP ${response.status}: ${body}`);

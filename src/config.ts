@@ -47,7 +47,12 @@ const envSchema = z.object({
   // Telegram
   TELEGRAM_BOT_TOKEN: z.string().min(1, "TELEGRAM_BOT_TOKEN is required"),
   ALLOWED_CHAT_IDS: allowedChatIdsSchema,
-  WEBHOOK_SECRET_TOKEN: z.string().min(1, "WEBHOOK_SECRET_TOKEN is required"),
+  WEBHOOK_SECRET_TOKEN: z
+    .string()
+    .regex(
+      /^[A-Za-z0-9_-]{1,256}$/,
+      "WEBHOOK_SECRET_TOKEN must be 1–256 characters matching [A-Za-z0-9_-]"
+    ),
 
   // AI Providers
   AI_PROVIDER: z.enum(["gemini", "groq"]).default("gemini"),

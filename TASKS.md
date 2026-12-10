@@ -34,15 +34,26 @@ Goal: before writing bot logic, verify in real life that the Gemini `AQ.` API ke
 3. Implement `src/bot/createBot.ts` (allowlist middleware + `claimUpdate` + error handler) and `src/dev.ts` (long polling + graceful shutdown).
 4. Run `npx tsc --noEmit`. Run a live test in the family group via `npm run dev`. Append report to `REPORT.md`. STOP.
 
-## Stage 3: Photo-to-List, Recipe Picker & Edge-Case Hardening
-1. Add photo handling (`message:photo`) to `src/bot/handlers/input.ts` (select medium/large photo size, download buffer, pass to `VoiceParser` as `image/jpeg`).
-2. Verify end-to-end `intent === "recipe"` flow → picker opens with pre-selected ingredients → uncheck items already at home → `p:apply` → pinned list updates and picker message is deleted.
-3. Test edge cases: bot lacks pin permission, pinned message manually deleted, duplicate tap (`message is not modified`), and switching to `AI_PROVIDER=groq`.
-4. Run `npx tsc --noEmit`, append report to `REPORT.md`. STOP.
+## Stage 3: Audit Hardening, UX v2 (Department Folders & Catalog), Photo-to-List & Recipe Picker
+1. **Customizable Catalog:** create `config/catalog.json` (7 departments + RU/EN overrides) and `src/catalog.ts` (Zod validation, dynamic prompt guide, legacy `1..6` mapping, override-priority `resolveCatalogMeta`).
+2. **Audit Hardening & Concurrency:**
+   - Add `src/utils/redact.ts` and route all logs through it; validate `WEBHOOK_SECRET_TOKEN` regex in `src/config.ts`.
+   - Upgrade `cartRepo.ts`: `version` optimistic locking via Redis Lua `EVAL`, separate `cart:{chatId}:listMsgId`, atomic `applyCartMutations`, `redis.multi()`, non-empty guard on `restoreBackup`, `i:`-prefixed `freq`/`meta` trimmed to top 100, and `messageId` on `PickerSession`.
+   - Upgrade AI layer: dynamic departments + individual emojis, resilient Zod parsing, broad Gemini → Groq fallback for audio/text, 180s Redis cooldown (`ai:gemini:cooldown`), and 22s shared deadline.
+3. **UX v2 (Department Folders + Single Auto-Bumped List):**
+   - Remove pinning; bump one fresh list to the bottom on cart-modifying input, `/start`, or `/list` (no duplicate echo reply).
+   - Implement `v:home`, `v:d:<deptId>`, `v:done`, `t:<id>:<deptId|done>`, stale list message detection, picker `messageId` verification, `try/finally` callback answering, 80-item cap, and 40-char button truncation.
+4. **Stage 3 Inputs:**
+   - Add `message:photo` handling (JPEG download + optional caption), 60s voice duration limit, `sendChatAction("typing")` + `👀`/`👍`/`🤷` reactions, and end-to-end `intent === "recipe"` picker flow.
+5. Run `npx tsc --noEmit`, update and run `scripts/test-ai-text.ts`, and verify live in the group chat (voice with Gemini + cooldown fallback, voice with `AI_PROVIDER=groq`, folder navigation + checkboxes + `Частые` + `Undo`, photo-to-list, and recipe picker). Append report to `REPORT.md`. STOP.
 
 ## Stage 4: Vercel Deployment (Webhook) & Production Verification
-1. Implement `api/webhook.ts` (`x-telegram-bot-api-secret-token` verification → `waitUntil(bot.handleUpdate(update))` → `200 OK`) and `vercel.json`.
-2. Implement `scripts/set-webhook.ts` for one-time registration of the webhook URL + `secret_token` with Telegram (and printing `getWebhookInfo`).
-3. Create a clear English `README.md` covering features, commands, environment variables, AI provider switching (`gemini` / `groq`), and Vercel deployment steps.
+1. Implement `api/webhook.ts` with:
+   - `crypto.timingSafeEqual` verification of `x-telegram-bot-api-secret-token` against `WEBHOOK_SECRET_TOKEN` (`401` on mismatch);
+   - `await bot.init()` before `handleUpdate`;
+   - `waitUntil(bot.handleUpdate(update).catch(redactedLog))` → immediate `200 OK`;
+   - explicit `maxDuration` configured in `vercel.json`.
+2. Implement `scripts/set-webhook.ts` for one-time registration of the webhook URL + `secret_token` + explicit `allowed_updates` (`["message", "callback_query"]`) with Telegram (and printing `getWebhookInfo`).
+3. Create a clear English `README.md` covering features, commands, environment variables, customizable `config/catalog.json`, AI provider switching (`gemini` / `groq`), and Vercel deployment steps.
 4. Run `npx tsc --noEmit`, confirm `.env` is excluded from git, guide the user through Vercel deployment, env var setup, and running `set-webhook`.
-5. Run final production verification in the group chat (voice, checkbox, frequent items, recipe, photo) with local `npm run dev` stopped. Append final report to `REPORT.md`.
+5. Run final production verification in the group chat (voice, folders/checkboxes, frequent items, recipe, photo) with local `npm run dev` stopped. Append final report to `REPORT.md`.

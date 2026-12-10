@@ -1,0 +1,8 @@
+{
+  "functions": {
+    "api/webhook.ts": {
+      "maxDuration": 30,
+      "includeFiles": "config/catalog.json"
+    }
+  }
+}

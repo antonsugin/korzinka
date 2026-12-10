@@ -202,3 +202,34 @@
    - **`GeminiProvider` (`gemini-3.5-flash`):** **3/4 PASS** (avg latency **4,785 ms**; `case-1` 4,103 ms, `case-2` 6,791 ms, `case-4` 3,461 ms; `case-3` hit the 8,003 ms timeout).
 4. Live group chat verification via `npm run dev`:
    - User ran and confirmed live testing across voice (`gemini` + cooldown fallback and `groq` live OGG upload), department folders + checkboxes + `Частые` + `Undo`, photo-to-list, and recipe picker (`all good`).
+
+---
+
+## Stage 4: Vercel Deployment (Webhook) & Documentation (Code Ready — Awaiting Vercel Deploy)
+
+### Created / Modified Files
+- `src/bot/ui/renderList.ts` — updated `bumpListMessage` to send and persist the new list message ID first, then delete the previous message inside `try/catch` to minimize Telegram client scroll-jump.
+- `src/ai/prompt.ts` — added explicit recipe-modification rule (honoring user exclusions and additions in `recipe.ingredients`).
+- `api/webhook.ts` — Vercel Serverless Function (`export default { fetch }`) with:
+  - `405 Method Not Allowed` (`Allow: POST`) for non-`POST` requests;
+  - `crypto.timingSafeEqual` verification of `x-telegram-bot-api-secret-token` against `WEBHOOK_SECRET_TOKEN` (checking UTF-8 byte lengths first, returning `401` on mismatch);
+  - safe JSON body parsing and `update_id` check (`400` on malformed JSON or invalid payload);
+  - module-level cached `botInitPromise` calling `bot.init()` once per cold start (cleared on error for retryability) before `bot.handleUpdate(update)`;
+  - `waitUntil(ensureBotInitialized().then(() => bot.handleUpdate(update)).catch(redactedLog))` returning HTTP `200` (`{ ok: true }`) immediately.
+- `vercel.json` — configured `api/webhook.ts` with `maxDuration: 30` and `includeFiles: "config/catalog.json"`.
+- `scripts/set-webhook.ts` & `package.json` — one-time webhook registration script (`npm run set-webhook -- --url=https://<project>.vercel.app`, or `WEBHOOK_URL`) configuring `${url}/api/webhook`, `secret_token`, and `allowed_updates: ["message", "callback_query"]`, followed by redacted `getWebhookInfo()` output.
+- `README.md` — comprehensive English documentation covering features, Telegram group setup (including disabling Group Privacy Mode and supergroup `chat_id` migration), `config/catalog.json` customization, environment variables table, `AI_PROVIDER` switching, local development, and Vercel deployment steps.
+
+### Commands Run & Verification Outputs
+1. `npx tsc --noEmit`
+   - Result: Exit code `0` (zero TypeScript errors).
+2. Local `api/webhook.ts` smoke test (without registering any live Telegram webhook):
+   - Result: **PASS** — verified `GET` → `405` (`Allow: POST`), missing secret → `401`, wrong-length secret → `401`, same-length wrong secret (`timingSafeEqual`) → `401`, malformed JSON → `400`, and missing `update_id` → `400`.
+3. `git check-ignore -v .env`
+   - Confirmed `.env` remains excluded by `.gitignore`.
+
+### Next Steps (User Action Required)
+1. Deploy repository on Vercel (Hobby plan) and configure all environment variables from `.env.example`.
+2. Stop any local `npm run dev` instance.
+3. Run `npm run set-webhook -- --url=https://<your-project>.vercel.app`.
+4. Run final production verification in the Telegram group chat (voice, folder checkboxes, frequent items, recipe picker, and photo-to-list).

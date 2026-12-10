@@ -180,7 +180,11 @@ export async function bumpListMessage(
   const backupExists = state.items.length === 0 ? await hasBackup(chatId) : false;
   const { text, reply_markup } = renderList(state, { kind: "home" }, backupExists);
 
-  if (previousMsgId !== null) {
+  // Send and persist the new list message first to minimize Telegram scroll-jump.
+  const sent = await api.sendMessage(chatId, text, { reply_markup });
+  await setActiveListMessageId(chatId, sent.message_id);
+
+  if (previousMsgId !== null && previousMsgId !== sent.message_id) {
     try {
       await api.deleteMessage(chatId, previousMsgId);
     } catch {
@@ -188,8 +192,6 @@ export async function bumpListMessage(
     }
   }
 
-  const sent = await api.sendMessage(chatId, text, { reply_markup });
-  await setActiveListMessageId(chatId, sent.message_id);
   return sent.message_id;
 }
 

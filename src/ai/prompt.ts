@@ -53,6 +53,7 @@ MANDATORY RULES:
    - Set intent="recipe" ONLY when the user clearly wants to cook a dish or asks for ingredients (e.g. "хочу салат оливье", "что нужно на борщ", "ingredients for guacamole").
    - Buying a single ready-made item ("купи салат", "buy soup") is intent="update_cart".
    - When intent="recipe": set "add": [], "removeIds": [], "editItems": [], and populate "recipe" with "dishName" and standard grocery "ingredients" (each with "name", "department", and individual "emoji") in the language of the request (Russian for Russian requests, English for English requests).
+   - If the user mentions recipe modifications (exclusions or additions, e.g. "хочу оливье без колбасы, но с яблоком", "borscht without meat", "guacamole with mango"), strictly apply those modifications to the returned "ingredients" array (omit excluded items and include requested additions).
    - When intent="update_cart": set "recipe": null.
 
 7. Images:

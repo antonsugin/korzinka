@@ -43,5 +43,6 @@ Goal: before writing bot logic, verify in real life that the Gemini `AQ.` API ke
 ## Stage 4: Vercel Deployment (Webhook) & Production Verification
 1. Implement `api/webhook.ts` (`x-telegram-bot-api-secret-token` verification → `waitUntil(bot.handleUpdate(update))` → `200 OK`) and `vercel.json`.
 2. Implement `scripts/set-webhook.ts` for one-time registration of the webhook URL + `secret_token` with Telegram (and printing `getWebhookInfo`).
-3. Run `npx tsc --noEmit`, confirm `.env` is excluded from git, guide the user through Vercel deployment, env var setup, and running `set-webhook`.
-4. Run final production verification in the group chat (voice, checkbox, frequent items, recipe, photo) with local `npm run dev` stopped. Append final report to `REPORT.md`.
+3. Create a clear English `README.md` covering features, commands, environment variables, AI provider switching (`gemini` / `groq`), and Vercel deployment steps.
+4. Run `npx tsc --noEmit`, confirm `.env` is excluded from git, guide the user through Vercel deployment, env var setup, and running `set-webhook`.
+5. Run final production verification in the group chat (voice, checkbox, frequent items, recipe, photo) with local `npm run dev` stopped. Append final report to `REPORT.md`.

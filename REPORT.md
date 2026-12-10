@@ -63,3 +63,64 @@
    - **Questions for Stage 1 / Stage 4 design:**
      - Should `GeminiProvider` include a bounded request timeout + brief retry on `503 UNAVAILABLE` (or optional automatic fallback to `GroqProvider`), especially given Vercel serverless execution budgets?
      - Should we also configure `thinkingConfig` (e.g., low/minimal thinking budget if supported by `gemini-3.5-flash`) in Stage 1 to reduce audio parsing latency below 10s?
+
+---
+
+## Stage 1: Storage Layer (Redis) & AI Providers
+
+### Created / Modified Files
+- `SPEC.md` — updated `GroqProvider` LLM from `llama-3.3-70b-versatile` to `openai/gpt-oss-120b`.
+- `TASKS.md` — added creating an English `README.md` to Stage 4.
+- `.env.example` & `src/config.ts` — updated default `GROQ_LLM_MODEL` to `openai/gpt-oss-120b`.
+- `src/storage/types.ts` — TypeScript interfaces for `Category`, `CartItem`, `CartState`, `PickerOption`, `PickerSession`, and repository method results.
+- `src/storage/redis.ts` — Upstash Redis REST client configured from `src/config.ts`.
+- `src/storage/cartRepo.ts` — full Redis repository:
+  - `claimUpdate(updateId)` (`SET dedup:update:{id} "1" NX EX 300`);
+  - `getState`, `saveState`, `hasBackup`;
+  - `addItems` (batch + list deduplication, unchecking on re-add, pipelined `ZINCRBY` on `freq` and `HSET` on `meta`);
+  - `toggleItem`, `removeItems`, `editItems` (with conflict handling + `meta` updates), `cleanChecked`, `clearWithBackup` (24h TTL), `restoreBackup`;
+  - `getFrequentItems(chatId, limit)` (excludes currently unchecked items, maps categories from `meta`);
+  - `savePicker`, `getPicker`, `deletePicker` (15m TTL).
+- `src/ai/types.ts` — `VoiceParser`, `ParseInput`, `ParseResult`, strict Zod schemas (`parseResultSchema` with intent/recipe invariant), `TransientAiError`, `UnsupportedMediaError`, and `parseAndValidateResult`.
+- `src/ai/prompt.ts` — bilingual RU+EN system prompt and user prompt builders enforcing code-switching preservation, Russian-priority duplicate merging, removals/renames, quantities, recipes, and images.
+- `src/ai/gemini.ts` — `GeminiProvider` using native `@google/genai` SDK with `responseMimeType: "application/json"`, `responseSchema`, `thinkingConfig: { thinkingBudget: 0 }`, 15s `AbortSignal.timeout`, 1 short retry (750 ms) on HTTP `503 UNAVAILABLE`, and secret-redacted errors.
+- `src/ai/groq.ts` — `GroqProvider` using `whisper-large-v3-turbo` (`/audio/transcriptions`) + `openai/gpt-oss-120b` (`/chat/completions` with `response_format: { type: "json_object" }`), 15s timeout, and `UnsupportedMediaError` advising Gemini on images.
+- `src/ai/index.ts` — `createVoiceParser()` and `FallbackVoiceParser` wrapping `GeminiProvider` with automatic fallback to `GroqProvider` on transient `503`/timeout errors for audio/text inputs (logging a concise secret-free warning).
+- `scripts/test-ai-text.ts` — 4-case test runner executing against both `GeminiProvider` and `GroqProvider`.
+
+### Commands Run & Verification Outputs
+1. `npx tsc --noEmit`
+   - Result: Exit code `0` (zero TypeScript errors).
+
+2. `cartRepo` live integration verification against Upstash Redis (isolated synthetic chat ID, all test keys deleted after run):
+   - Result: **PASS** — verified `claimUpdate` (idempotent `NX`), `addItems` (dedup + `freq`/`meta` updates), `toggleItem`, re-add unchecking, `editItems`, `cleanChecked`, `getFrequentItems`, `clearWithBackup`, `hasBackup`, `restoreBackup`, `removeItems`, and `savePicker`/`getPicker`/`deletePicker`.
+
+3. `npx tsx scripts/test-ai-text.ts`
+   - **`GroqProvider` (`openai/gpt-oss-120b`):** **4/4 PASS** (avg latency: **1,466 ms**)
+     - `case-1` (Bilingual mix + synonyms, 1,553 ms): **PASS** — merged `"помидоры"` + `"томаты"` into `"Помидоры"`, preserved `"Potatoes"`, `"Bananas"`, `"Яблоки"`, all category `1`.
+     - `case-2` (Duplicate + RU priority + uncheck checked item, 1,453 ms): **PASS** — `editItems: [{ id: "abc111", newName: "Помидоры" }]`, `add: [{ name: "Молоко", category: 3 }, { name: "Bread", category: 2 }]`, no duplicate for `Tomatoes`/`Помидоры`.
+     - `case-3` (Removal `"убери bananas"`, 883 ms): **PASS** — `removeIds: ["item02"]`, `add: []`.
+     - `case-4` (Recipe `"хочу салат оливье"`, 1,973 ms): **PASS** — `intent: "recipe"`, `dishName: "Оливье"`, 9 Russian ingredients with accurate categories.
+   - **`GeminiProvider` (`gemini-3.5-flash`, `thinkingConfig: { thinkingBudget: 0 }`):** **1/4 PASS, 3/4 TIMEOUT (15s)**
+     - `case-1` (15,013 ms): `Gemini transient error: This operation was aborted`
+     - `case-2` (15,004 ms): `Gemini transient error: This operation was aborted`
+     - `case-3` (7,012 ms): **PASS** — `{"intent":"update_cart","add":[],"removeIds":["item02"],"editItems":[],"recipe":null}` (confirmed `gemini-3.5-flash` accepts `thinkingConfig: { thinkingBudget: 0 }` without schema/API error).
+     - `case-4` (15,004 ms): `Gemini transient error: This operation was aborted`
+
+4. Diagnostic benchmark of `gemini-3.5-flash` (`default` vs `thinkingBudget: 0` vs `thinkingLevel: MINIMAL`) on a minimal JSON prompt (`Return JSON: {"ok": true}`):
+   - `default`: failed in 2,656 ms with HTTP `503 UNAVAILABLE` (`"This model is currently experiencing high demand..."`).
+   - `thinkingBudget: 0`: aborted at 25,013 ms timeout.
+   - `thinkingLevel: MINIMAL`: aborted at 25,004 ms timeout.
+
+5. Live `FallbackVoiceParser` (`voiceParser` from `src/ai/index.ts`, `gemini+groq`) verification:
+   - Gemini timed out at 15s -> logged `[ai] Primary provider "gemini" failed with transient error (Gemini transient error: This operation was aborted); falling back to "groq".` -> Groq returned valid JSON (`Молоко`, `Bananas`) in ~1s (total 16,029 ms). **PASS**.
+
+### Deviations, API Errors & Open Questions for the Architect
+1. **Persistent `gemini-3.5-flash` server-side high demand / latency spikes:**
+   - Although `gemini-3.5-flash` accepts `thinkingConfig: { thinkingBudget: 0 }` (verified via `case-3` passing), the model endpoint is currently experiencing severe Google-side 503/timeout stalls (15s–25s+ even on trivial 5-token prompts regardless of `thinkingConfig`).
+   - Meanwhile, `GroqProvider` (`openai/gpt-oss-120b`) passed 4/4 cases in ~1.47s avg, and `FallbackVoiceParser` automatically recovered from Gemini timeouts as designed.
+   - Available Gemini Flash models currently returned by `ai.models.list()` for this key:
+     - `models/gemini-2.5-flash`, `models/gemini-2.5-flash-lite`, `models/gemini-3.1-flash-lite`, `models/gemini-3.5-flash`, `models/gemini-3.5-flash-lite`, `models/gemini-3.6-flash`, `models/gemini-3.7-flash`, `models/gemini-3.8-flash`
+   - **Questions before Stage 2:**
+     - Should we keep `GEMINI_MODEL=gemini-3.5-flash` (relying on automatic Groq fallback during spikes), or switch `GEMINI_MODEL` to a faster/less congested Flash model (e.g. `gemini-2.5-flash` or `gemini-3.5-flash-lite`)?
+     - Should we tighten the Gemini request timeout (e.g., from `15s` to `8s` or `10s`) so fallback to Groq feels responsive in Telegram (and stays comfortably within Vercel serverless limits)?

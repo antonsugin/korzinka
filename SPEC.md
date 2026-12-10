@@ -16,7 +16,7 @@ Core user flows:
 - **Database:** `@upstash/redis` (HTTP REST API; no SQL migrations or connection pools).
 - **AI Layer:** unified `VoiceParser` interface with two providers:
   - `GeminiProvider` (default, `@google/genai`) — direct multimodal parsing of audio (`.ogg`), images, and text returning strict JSON.
-  - `GroqProvider` (fallback) — `whisper-large-v3-turbo` for audio transcription + `llama-3.3-70b-versatile` for text-to-JSON parsing (for photos, return a clean message advising Gemini or use an available vision model).
+  - `GroqProvider` (fallback) — `whisper-large-v3-turbo` for audio transcription + `openai/gpt-oss-120b` for text-to-JSON parsing (for photos, return a clean message advising Gemini or use an available vision model).
   - Switchable via `AI_PROVIDER=gemini|groq` in `.env`.
 
 ## 3. Repository Structure

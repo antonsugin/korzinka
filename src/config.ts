@@ -55,7 +55,7 @@ const envSchema = z.object({
   GEMINI_MODEL: z.string().min(1).default("gemini-3.5-flash"),
   GROQ_API_KEY: z.string().min(1, "GROQ_API_KEY is required"),
   GROQ_WHISPER_MODEL: z.string().min(1).default("whisper-large-v3-turbo"),
-  GROQ_LLM_MODEL: z.string().min(1).default("llama-3.3-70b-versatile"),
+  GROQ_LLM_MODEL: z.string().min(1).default("openai/gpt-oss-120b"),
 
   // Upstash Redis
   UPSTASH_REDIS_REST_URL: z.string().url("UPSTASH_REDIS_REST_URL must be a valid URL"),

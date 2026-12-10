@@ -75,8 +75,8 @@ export function registerCallbackHandlers(bot: Bot): void {
       const data = ctx.callbackQuery.data;
       const clickedMsgId = ctx.callbackQuery.message?.message_id;
 
-      // Picker callbacks (`p:*`) are bound to their own picker session + messageId.
-      if (data.startsWith("p:")) {
+      // Picker callbacks (`p:*` and `pf:*`) are bound to their own picker session + messageId.
+      if (data.startsWith("p:") || data.startsWith("pf:")) {
         const session = await getPicker(chatId, userId);
         if (
           !session ||
@@ -135,6 +135,39 @@ export function registerCallbackHandlers(bot: Bot): void {
           return;
         }
 
+        if (data === "pf:home") {
+          session.activeDepartment = null;
+          await savePicker(chatId, userId, session);
+          const { text, reply_markup, parse_mode } = renderPicker(session);
+
+          try {
+            await ctx.editMessageText(text, { reply_markup, parse_mode });
+          } catch (err) {
+            if (!isMessageNotModifiedError(err)) {
+              throw err;
+            }
+          }
+          return;
+        }
+
+        if (data.startsWith("pf:d:")) {
+          const deptId = data.slice(5);
+          session.activeDepartment = isValidDepartmentId(deptId)
+            ? deptId
+            : null;
+          await savePicker(chatId, userId, session);
+          const { text, reply_markup, parse_mode } = renderPicker(session);
+
+          try {
+            await ctx.editMessageText(text, { reply_markup, parse_mode });
+          } catch (err) {
+            if (!isMessageNotModifiedError(err)) {
+              throw err;
+            }
+          }
+          return;
+        }
+
         const idx = Number(data.slice(2));
         if (!Number.isInteger(idx) || idx < 0 || idx >= session.options.length) {
           return;
@@ -142,10 +175,10 @@ export function registerCallbackHandlers(bot: Bot): void {
 
         session.options[idx].selected = !session.options[idx].selected;
         await savePicker(chatId, userId, session);
-        const { text, reply_markup } = renderPicker(session);
+        const { text, reply_markup, parse_mode } = renderPicker(session);
 
         try {
-          await ctx.editMessageText(text, { reply_markup });
+          await ctx.editMessageText(text, { reply_markup, parse_mode });
         } catch (err) {
           if (!isMessageNotModifiedError(err)) {
             throw err;
@@ -237,7 +270,7 @@ export function registerCallbackHandlers(bot: Bot): void {
       }
 
       if (data === "a:freq") {
-        const frequent = await getFrequentItems(chatId, 15);
+        const frequent = await getFrequentItems(chatId, 50);
         if (frequent.length === 0) {
           toast = "Пока нет частых покупок";
           return;
@@ -245,7 +278,8 @@ export function registerCallbackHandlers(bot: Bot): void {
 
         const session: PickerSession = {
           mode: "frequent",
-          title: "📋 Частые покупки",
+          title: "БАЗА ЧАСТЫХ ПОКУПОК",
+          activeDepartment: null,
           options: frequent.map((item) => ({
             name: item.name,
             department: item.department,
@@ -254,8 +288,8 @@ export function registerCallbackHandlers(bot: Bot): void {
           })),
         };
 
-        const { text, reply_markup } = renderPicker(session);
-        const sent = await ctx.reply(text, { reply_markup });
+        const { text, reply_markup, parse_mode } = renderPicker(session);
+        const sent = await ctx.reply(text, { reply_markup, parse_mode });
         await savePicker(chatId, userId, {
           ...session,
           messageId: sent.message_id,

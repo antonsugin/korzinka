@@ -701,7 +701,7 @@ function parseMetaEntry(
 
 export async function getFrequentItems(
   chatId: number,
-  limit = 15
+  limit = 50
 ): Promise<FrequentItem[]> {
   const state = await getState(chatId);
   const activeUnchecked = new Set(
@@ -710,7 +710,7 @@ export async function getFrequentItems(
       .map((item) => normalizeCatalogKey(item.name))
   );
 
-  const fetchCount = Math.max(limit + activeUnchecked.size + 10, 40);
+  const fetchCount = Math.max(limit + activeUnchecked.size + 10, FREQ_MAX_ENTRIES);
   const [rankedMembers, metaMap] = await Promise.all([
     redis.zrange<string[]>(freqKey(chatId), 0, fetchCount - 1, { rev: true }),
     redis.hgetall<Record<string, unknown>>(metaKey(chatId)),
@@ -784,6 +784,8 @@ export async function getPicker(
     mode: obj.mode,
     title: obj.title,
     messageId: typeof obj.messageId === "number" ? obj.messageId : undefined,
+    activeDepartment:
+      typeof obj.activeDepartment === "string" ? obj.activeDepartment : null,
     options,
   };
 }

@@ -240,3 +240,26 @@
 - **L1 (`src/ai/gemini.ts`):** Restricted the single internal `503` retry to `image` requests or fast failures (`< 2,000 ms`), so slow `503`s on `audio`/`text` hand off immediately to Groq.
 - **L2 (`scripts/set-webhook.ts`):** Rejected URLs with query parameters or hash fragments (`parsed.search` / `parsed.hash`) and built the normalized base URL from `${parsed.origin}${parsed.pathname}`.
 - **Verification:** `npx tsc --noEmit` (exit `0`), local `api/webhook.ts` smoke test (`PASS`: `405` / `401` / `400`), and live Redis `swapActiveListMessageId` test (`PASS`).
+
+---
+
+## Stage 4 Production Verification & v2.1 Update (Folder-Based Frequent Picker & TS2688 Fix)
+
+### Live Production Verification
+- Production Vercel webhook deployment verified live by the user in the family Telegram group chat.
+- Vercel runtime logs confirmed automatic Gemini → Groq fallback works as designed on voice/text requests.
+
+### v2.1 Created / Modified Files
+- `src/storage/types.ts` & `src/storage/cartRepo.ts` — added optional `activeDepartment?: string | null` to `PickerSession` (persisted on read/write) and raised `getFrequentItems` default/caller limit to `50` (fetching up to `FREQ_MAX_ENTRIES = 100` before excluding active unchecked items).
+- `src/bot/ui/renderPicker.ts` — switched picker messages to `parse_mode: "HTML"` with strict HTML escaping and distinct `<blockquote>` headers:
+  - `mode === "frequent"` folders view (`🔷 <deptEmoji> <deptName> (<total>[ • 🟢<selected>])` → `pf:d:<deptId>`) and department view (`➕`/`🟢` item toggles → `p:<index>`, `[⬅️ К отделам базы]` → `pf:home`, `[🟢 Добавить в список (N)]` → `p:apply`, `[❌ Закрыть базу]` → `p:cancel`);
+  - `mode === "recipe"` flat list styled with `<blockquote><b>🍳 РЕЦЕПТ: ...</b>...</blockquote>`.
+- `src/bot/handlers/callbacks.ts` & `src/bot/handlers/input.ts` — added `pf:home` and `pf:d:<deptId>` handling (bound to `session.messageId`), preserved `activeDepartment` on `p:<idx>` toggles, updated `a:freq` to load 50 items, and passed `parse_mode: "HTML"` when sending/editing picker messages. Photo handling was left untouched.
+- `tsconfig.json` — removed explicit `"types": ["node"]` to eliminate `TS2688: Cannot find type definition file for 'node'` during Vercel builds while preserving full `@types/node` typechecking locally.
+- `SPEC.md` & `README.md` — documented the v2.1 folder-based Frequent Items picker.
+
+### Verification Outputs
+1. `npx tsc --noEmit` — Exit code `0` (zero errors).
+2. Local `api/webhook.ts` smoke test — **PASS** (`405` / `401` / `400`).
+3. `renderPicker` unit test — **PASS** (HTML escaping, `<blockquote>` headers, `pf:d:<deptId>` / `pf:home` / `p:<idx>` callbacks all <= 25 bytes, button labels <= 40 chars).
+4. `git check-ignore -v .env` — Confirmed `.env` remains excluded by `.gitignore`.

@@ -9,8 +9,7 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "noEmit": true,
-    "types": ["node"]
+    "noEmit": true
   },
   "include": ["src/**/*.ts", "scripts/**/*.ts", "api/**/*.ts"],
   "exclude": ["node_modules", "dist"]

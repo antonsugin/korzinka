@@ -115,7 +115,7 @@ async function processMediaInput(
     if (result.intent === "recipe" && result.recipe) {
       const session: PickerSession = {
         mode: "recipe",
-        title: `🍳 ${result.recipe.dishName}`,
+        title: result.recipe.dishName,
         options: result.recipe.ingredients.map((ing) => ({
           name: ing.name,
           department: ing.department,
@@ -124,9 +124,10 @@ async function processMediaInput(
         })),
       };
 
-      const { text, reply_markup } = renderPicker(session);
+      const { text, reply_markup, parse_mode } = renderPicker(session);
       const sent = await ctx.reply(text, {
         reply_markup,
+        parse_mode,
         reply_parameters: {
           message_id: messageId,
           allow_sending_without_reply: true,

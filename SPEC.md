@@ -100,6 +100,7 @@ Core user flows:
   - `mode: "frequent" | "recipe"`
   - `title: string`
   - `messageId?: number` (bound to the sent picker message to prevent stale picker clicks)
+  - `activeDepartment?: string | null` (for folder navigation inside `mode === "frequent"`)
   - `options: Array<{ name: string, department: string, emoji: string, selected: boolean }>`
 
 ## 6. Store Departments & Customizable Catalog (`config/catalog.json`)
@@ -179,13 +180,22 @@ User-facing Telegram UI labels below are intentionally in Russian for the family
   - If text input has 0 recognized items (casual chat): set reaction to `🤷` (`try/catch`) without posting a noisy text reply.
 
 ### Screen 2: Shared Picker UI (`renderPicker.ts`)
-Reused by two workflows:
-1. Tapping `[📋 Частые]` — loads up to 15 most frequent items from `cart:{chatId}:freq` + `meta` (excluding items already unchecked in the active list), all initially `selected: false`.
-2. AI response with `intent === "recipe"` — displays the dish's ingredients, all initially `selected: true` (the user unchecks items already at home).
-- **Message Binding:** store `messageId` in `PickerSession` immediately after sending; ignore clicks where `clickedMsgId !== session.messageId`.
-- **Inline Keyboard:**
-  - 1 option per row: `[☑️ <emoji> <name>]` or `[⬜ <emoji> <name>]` → `p:<index>`
-  - Bottom row: `[➕ Добавить выбранное]` (`p:apply`) | `[❌ Отмена]` (`p:cancel`)
+Rendered with `parse_mode: "HTML"` (with all dynamic names HTML-escaped) and Telegram `<blockquote>` headers so pickers are visually unmistakable from the main shopping list. Reused by two workflows:
+1. **Frequent Items (`mode === "frequent"`, folder-based):** tapping `[📋 Частые]` loads up to 50 most frequent items from `cart:{chatId}:freq` + `meta` (excluding items already unchecked in the active list), all initially `selected: false`:
+   - **Folders View (`activeDepartment` null):**
+     - Header: `<blockquote><b>📚 БАЗА ЧАСТЫХ ПОКУПОК</b>\nВыбери отделы и отметь нужное (выбрано: <b>N</b>)</blockquote>`
+     - Department buttons (only departments with options, sorted by catalog `order`): `🔷 <deptEmoji> <deptName> (<total>)` (or `(<total> • 🟢<selectedCount>)`) → `pf:d:<deptId>`
+     - Bottom row: `[🟢 Добавить в список (N)]` (`p:apply`) | `[❌ Закрыть базу]` (`p:cancel`)
+   - **Department View (`activeDepartment === deptId`):**
+     - Header: `<blockquote><b>📚 БАЗА ЧАСТЫХ · <deptEmoji> <deptName></b>\nВыбрано всего: <b>N</b></blockquote>`
+     - Option buttons (1 per row): `➕ <emoji> <name>` (unselected) or `🟢 <emoji> <name>` (selected) → `p:<index>`
+     - Bottom row 1: `[⬅️ К отделам базы]` (`pf:home`)
+     - Bottom row 2: `[🟢 Добавить в список (N)]` (`p:apply`) | `[❌ Закрыть базу]` (`p:cancel`)
+2. **Recipe Ingredients (`mode === "recipe"`, flat list):** AI response with `intent === "recipe"` displays the dish's ingredients, all initially `selected: true`:
+   - Header: `<blockquote><b>🍳 РЕЦЕПТ: <dishName></b>\nСними галочки с того, что уже есть дома (выбрано: <b>N</b>)</blockquote>`
+   - 1 option per row: `[☑️ <emoji> <name>]` or `[⬜ <emoji> <name>]` → `p:<index>`
+   - Bottom row: `[➕ Добавить выбранное]` (`p:apply`) | `[❌ Отмена]` (`p:cancel`)
+- **Message Binding:** store `messageId` in `PickerSession` immediately after sending; ignore `p:*` and `pf:*` clicks where `clickedMsgId !== session.messageId`.
 - On `p:apply`: atomically add selected options to the active list, delete the picker message (`try/catch`), and auto-bump the single live list to the bottom. On `p:cancel`: delete the picker session and picker message.
 
 ### Commands

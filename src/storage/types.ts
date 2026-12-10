@@ -25,6 +25,7 @@ export interface PickerSession {
   mode: "frequent" | "recipe";
   title: string;
   messageId?: number;
+  activeDepartment?: string | null;
   options: PickerOption[];
 }
 
